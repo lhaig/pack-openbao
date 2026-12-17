@@ -37,13 +37,13 @@ variable "image" {
 }
 
 variable "openbao_version" {
-  description = "The OpenBao image tag. Pinned; never use latest."
+  description = "The OpenBao image tag. Pinned; latest is refused."
   type        = string
   default     = "2.7.3"
 }
 
 variable "nomad_var_path" {
-  description = "Path of the Nomad Variable that holds the secrets. Defaults to nomad/jobs/<job name>. Keys: tls_cert, tls_key and tls_ca (PEM), unless tls_disable is true; static_seal_key, and static_seal_previous_key while static_seal_previous_key_id is set (base64 or hex, no newline)."
+  description = "Path of the Nomad Variable that holds the secrets. Defaults to nomad/jobs/<job name>. Keys: tls_cert, tls_key and tls_ca (PEM), unless tls_disable is true; static_seal_key, and static_seal_previous_key while static_seal_previous_key_id is set (base64 or hex, no newline), with seal_type static; transit_seal_token (no newline), and transit_seal_ca (PEM) when transit_tls_ca is true, with seal_type transit."
   type        = string
   default     = ""
 }
@@ -55,7 +55,7 @@ variable "tls_disable" {
 }
 
 variable "volume_source" {
-  description = "Volume name for raft data. host: the host volume name, which must exist on every node that can run the job. csi: the base name; per_alloc adds an index, so volumes <volume_source>[0] to [count-1] must exist."
+  description = "Volume name for raft data. host: the host volume name, which must exist on exactly count nodes (one per alloc); use csi if more nodes are eligible. csi: the base name; per_alloc adds an index, so volumes <volume_source>[0] to [count-1] must exist."
   type        = string
   default     = "openbao-data"
 }

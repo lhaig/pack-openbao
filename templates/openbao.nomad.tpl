@@ -15,9 +15,11 @@ job [[ template "job_name" . ]] {
     shutdown_delay = "20s"
 [[- end ]]
 
-    # Always set. It does nothing at count 1, so a 1 to 3 upgrade changes only
-    # count. It is safe with max_parallel 1 because a destructive update stops
-    # the old alloc before it places the new one.
+    # Always set. It does nothing at count 1. Going from count 1 to 3 is not a
+    # count-only change: the config template gains retry_join and the update
+    # block becomes manual, so node 0 is replaced. It is safe with
+    # max_parallel 1 because a destructive update stops the old alloc before it
+    # places the new one.
     constraint {
       operator = "distinct_hosts"
       value    = "true"
@@ -57,8 +59,16 @@ job [[ template "job_name" . ]] {
       port "api" {
         to = 8200
       }
+      # With count > 1 the cluster port is static. Raft keeps the address
+      # stored in its configuration and OpenBao sets no address provider, so
+      # a replacement on a new dynamic port would be unreachable for the
+      # leader and a rolling upgrade could lose quorum (see tests/smoke.sh).
+      # distinct_hosts keeps this conflict-free between nodes of one job.
       port "cluster" {
-        to = 8201
+[[- if gt (int (var "count" .)) 1 ]]
+        static = 8201
+[[- end ]]
+        to     = 8201
       }
     }
 

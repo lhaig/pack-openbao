@@ -8,10 +8,10 @@ TLS: the Nomad Variable [[ template "nomad_var_path" . ]] must hold the items tl
 Traefik: TCP passthrough on entrypoint [[ var "traefik_entrypoint" . ]]. Set BAO_ADDR=https://[[ var "traefik_host" . ]], with the port if the entrypoint is not on 443. The OpenBao certificate must include [[ var "traefik_host" . ]] as a SAN.
 [[ end ]]
 [[ if eq (var "seal_type" .) "static" ]]
-Static seal: the Nomad Variable [[ template "nomad_var_path" . ]] must also hold the key static_seal_key[[ if var "static_seal_previous_key_id" . ]] and static_seal_previous_key[[ end ]], in base64 or hex with no newline.
+Static seal: the Nomad Variable [[ template "nomad_var_path" . ]] must [[ if not (var "tls_disable" .) ]]also [[ end ]]hold the key static_seal_key[[ if var "static_seal_previous_key_id" . ]] and static_seal_previous_key[[ end ]], in base64 or hex with no newline.
 [[ end ]]
 [[ if eq (var "seal_type" .) "transit" ]]
-Transit seal: the Nomad Variable [[ template "nomad_var_path" . ]] must also hold the key transit_seal_token[[ if var "transit_tls_ca" . ]] and transit_seal_ca (PEM)[[ end ]], with no newline in the token. The token needs update on [[ var "transit_mount_path" . | trimSuffix "/" ]]/encrypt/[[ var "transit_key_name" . ]] and [[ var "transit_mount_path" . | trimSuffix "/" ]]/decrypt/[[ var "transit_key_name" . ]].
+Transit seal: the Nomad Variable [[ template "nomad_var_path" . ]] must [[ if not (var "tls_disable" .) ]]also [[ end ]]hold the key transit_seal_token[[ if var "transit_tls_ca" . ]] and transit_seal_ca (PEM)[[ end ]], with no newline in the token. The token needs update on [[ var "transit_mount_path" . | trimSuffix "/" ]]/encrypt/[[ var "transit_key_name" . ]] and [[ var "transit_mount_path" . | trimSuffix "/" ]]/decrypt/[[ var "transit_key_name" . ]].
 [[ end ]]
 [[ if gt (int (var "count" .)) 1 ]]
 [[ if ne (var "seal_type" .) "shamir" ]]

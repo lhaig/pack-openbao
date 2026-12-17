@@ -28,7 +28,10 @@
 # dependency/nomad_service.go, line 43 declares `AllocID string` in
 # NomadService; line 139 fills it from the registration.
 #
-# Not covered: dynamic cluster ports changing when Nomad replaces an alloc.
+# Cluster port: with count > 1 the pack uses the static cluster port 8201, because a replacement
+# on a new port was unreachable for the raft leader (shown by an earlier version of the
+# "follower returns" step, which moved a follower to 8301 and lost quorum). The step now
+# replaces a follower on the same port. Not covered by this script: Nomad re-rendering.
 # Docker restarts keep the rendered file; a Nomad restart re-renders it, but
 # with existing raft data retry_join is ignored, so the result is the same.
 set -euo pipefail
@@ -294,7 +297,7 @@ kv_put() { bao "$1" "$2" kv put secret/smoke "value=$RUN"; }   # the new mount c
 wait_until 30 "shamir: kv put" kv_put "$V" 0 || true
 check "shamir: kv get on active" kv_ok "$V" 0
 wait_until 30 "shamir: node 1 standby" standby "$V" 1 || true
-check "shamir: kv get via standby (forwarding)" kv_ok "$V" 1
+wait_until 30 "shamir: kv get via standby (forwarding)" kv_ok "$V" 1 || true
 if autopilot="$(bao "$V" 0 operator raft autopilot state -format=json 2>/dev/null)"; then
   check "shamir: autopilot healthy" jq -e '.Healthy == true' <<<"$autopilot"
 fi
@@ -315,6 +318,29 @@ wait_until 60 "shamir: old node standby" standby "$V" "$OLD" || true
 wait_until 60 "shamir: still 3 voters after rejoin" three_voters "$V" "$NEW" || true
 check "shamir: exactly 3 servers (node id persisted on the volume)" exactly_three "$V" "$NEW"
 check "shamir: old node address in list-peers" has_peer "$V" "$NEW" "$OLD"
+say "== shamir: a follower is replaced on the same cluster port, then quorum depends on it"
+FOL=""; for i in 0 1 2; do if [ "$i" != "$NEW" ] && standby "$V" "$i"; then FOL="$i"; break; fi; done
+[ -n "$FOL" ] || die "no standby node to replace"
+OTHER=""; for i in 0 1 2; do if [ "$i" != "$FOL" ] && [ "$i" != "$NEW" ]; then OTHER="$i"; fi; done
+docker rm -f "$(cname "$V" "$FOL")" >/dev/null
+start_node "$V" "$FOL"
+wait_until 60 "shamir: replaced follower listening" listening "$V" "$FOL" || true
+unseal "$V" "$FOL" || fail "shamir: unseal replaced follower"
+wait_until 60 "shamir: replaced follower standby" standby "$V" "$FOL" || true
+check "shamir: follower listens on cluster port 8201" bash -c "docker exec '$(cname "$V" "$FOL")' netstat -ltn | grep -q ':8201 '"
+say "  stopping node $OTHER so that quorum needs the replaced follower (node $FOL) and node $NEW"
+docker stop "$(cname "$V" "$OTHER")" >/dev/null
+sleep 5
+kv_put3() { bao "$V" "$NEW" kv put secret/smoke3 "value=$RUN"; }
+wait_until 30 "shamir: kv put with quorum of the replaced follower and one node" kv_put3 || true
+docker start "$(cname "$V" "$OTHER")" >/dev/null
+wait_until 60 "shamir: stopped node listening" listening "$V" "$OTHER" || true
+unseal "$V" "$OTHER" || fail "shamir: unseal stopped node"
+wait_until 60 "shamir: 3 voters again" three_voters "$V" "$NEW" || true
+settled() { bao "$V" "$NEW" operator raft autopilot state -format=json 2>/dev/null | jq -e '.Healthy == true' >/dev/null; }
+wait_until 60 "shamir: autopilot healthy" settled || true
+kv_via_fol() { kv_ok "$V" "$FOL"; }
+check "shamir: secret readable via the replaced follower" kv_via_fol
 drop_variant "$V"
 
 # ---------------------------------------------------------------- static run

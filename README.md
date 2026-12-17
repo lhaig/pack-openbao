@@ -11,8 +11,8 @@ Requirements:
 - Nomad and Wander. The pack is tested with Nomad 2.0.2 and Wander 0.2.3. `tests/validate.sh` runs `job validate` with both.
 - Nomad Pack. The pack is tested with nomad-pack 0.4.2.
 - The Docker task driver.
-- A host volume or a CSI volume for raft data on every eligible node. See Storage.
-- A Nomad Variable with the items `tls_cert`, `tls_key` and `tls_ca` (PEM). Not needed with `tls_disable`.
+- A host volume on exactly `count` nodes, or CSI volumes, for raft data. See Storage.
+- A Nomad Variable with the items `tls_cert`, `tls_key` and `tls_ca` (PEM). The TLS items are not needed with `tls_disable`. The Variable is needed unless `tls_disable` is set and `seal_type` is shamir.
 - Nomad ACLs: the job reads its Variable through workload identity. See Security.
 
 Examples are in `examples/`. Each file is a nomad-pack vars file with its prerequisites in the header.
@@ -29,7 +29,7 @@ Examples are in `examples/`. Each file is a nomad-pack vars file with its prereq
 
 This procedure deploys three nodes with a static seal and host volumes.
 
-1. Create a host volume named `openbao-data` on every eligible Nomad client.
+1. Create a host volume named `openbao-data` on exactly three Nomad clients, one per node. With a larger set of clients, use CSI volumes instead. See Storage.
 2. Issue a server certificate. Its SANs must cover every node IP (the `NOMAD_ADDR_api` value of each allocation) and `traefik_host` when set. Nodes verify each other by IP unless `tls_servername` is set.
 3. Write the Nomad Variable. `nomad var put` replaces every item at the path, so list all items in one command:
 
@@ -56,7 +56,7 @@ Ramble cannot run this pack yet. `ramble pack run` renders the pack locally befo
 
 ## Initialise and unseal
 
-Run these commands against one node. Set `BAO_ADDR` to `https://<node ip>:8200` and `BAO_CACERT` to the CA file.
+Run these commands against one node. The api port is dynamic. Set `BAO_ADDR` to `https://<node api address>`, using the `Address:Port` of one allocation from `nomad service info <job name>` or `nomad alloc status <alloc id>`. With `tls_disable`, use `http://`. Set `BAO_CACERT` to the CA file. For client access, `traefik_host` is the alternative.
 
 Shamir seal (default):
 
@@ -104,7 +104,7 @@ Recover a node in one of these ways:
 - Join the node by hand to the first node, using the cluster CA:
 
 ```
-bao operator raft join -leader-ca-cert="$(cat ca.crt)" https://<node 0 address>:8200
+bao operator raft join -leader-ca-cert="$(cat ca.crt)" https://<node 0 api address>
 ```
 
 A joined node under the Shamir seal needs unsealing. See Initialise and unseal.
@@ -180,6 +180,19 @@ A snapshot contains the encrypted data. Restoring it needs the same unseal keys 
 4. Nomad replaces one node at a time. For each node, unseal it or check that it unsealed itself, check state as described under Checking cluster state, then mark it healthy. See Deployments and health marking.
 
 The next node is not replaced until the previous one is marked healthy.
+
+Scaling from 1 to 3 replaces node 0. Unseal it and mark it healthy.
+
+### Removing a dead peer
+
+A replacement that starts with an empty volume leaves its old peer in the raft configuration. Autopilot does not remove dead servers by default. Find the dead peer and remove it:
+
+```
+bao operator raft list-peers
+bao operator raft remove-peer <node id>
+```
+
+To remove dead servers automatically, run `bao operator raft autopilot set-config -cleanup-dead-servers=true -min-quorum=<count>`. This is opt-in.
 
 ## Seals
 
@@ -258,7 +271,7 @@ Migration between auto seals (static to transit or back) is not supported by the
 
 ## Storage
 
-- `host` (default): one host volume named `volume_source` on every eligible node, mounted at `/openbao/file`. The data belongs to that host.
+- `host` (default): one host volume named `volume_source` on exactly `count` nodes, mounted at `/openbao/file`. The data belongs to that host. With `distinct_hosts` and `max_parallel` 1, each replacement can then only land on its own host. If the volume exists on more nodes than `count`, a replacement can land on a host with an empty volume. That node gets a new node ID and the old peer stays in the raft configuration as a dead server. Use `csi` when more nodes are eligible.
 - `csi`: create `count` volumes named `<volume_source>[0]` to `<volume_source>[count-1]` in the job namespace, each with access mode `single-node-writer` and attachment mode `file-system`. The job uses `per_alloc`, so allocation N mounts index N. Example spec for index 0, for `nomad volume create`. Adjust `plugin_id` and parameters for your driver and repeat for each index:
 
 ```
@@ -296,7 +309,7 @@ Set `traefik_host` to register a Traefik TCP router with TLS passthrough: `HostS
 - Clients see the OpenBao certificate, so it must list `traefik_host` as a SAN. Set `BAO_ADDR=https://<host>`, with the port if the entrypoint is not on 443, and `BAO_CACERT` to the operator CA.
 - The tags are on the `<job>` service, not `<job>-active`. Traefik's Nomad provider filters only on `traefik.enable` and constraints. Nomad's service registrations carry no check status (Traefik v3.0, as pinned in nomad-traefik, through v3.8.3). Tags on `<job>-active` would still route to every node.
 - Traefik routes to every node. Standbys forward requests to the active node over the cluster port. A sealed node answers 503, so after a restart about 1 in N requests fail until the node is unsealed. Clients should retry.
-- Router and service names come from `job_name`, which must match `[A-Za-z0-9_-]+` when `traefik_host` is set, so two installs do not collide.
+- Router and service names come from `job_name`, which must match `[A-Za-z0-9-]`, start and end with a letter or digit and be at most 56 characters, so two installs do not collide. Service names derive from it.
 - `traefik_host` is refused with `tls_disable`, because a HostSNI router cannot match plain HTTP.
 - The router matches on SNI. A client that sends none, such as one using an IP address in `BAO_ADDR`, does not match.
 - With `traefik_host` the group gets `shutdown_delay = "20s"`, longer than Traefik's default 15 second refresh interval, so Traefik drops a node before it stops. Each rolling step takes 20 seconds longer.
@@ -325,13 +338,15 @@ This integration is not exercised by any test in this repository. The workload-i
 - A static seal puts the unseal key in the Nomad Variable. Anyone who can read the Variable can unseal OpenBao. Restrict ACLs on `nomad_var_path`.
 - Trust chains to Nomad's Variable encryption (its keyring). A transit seal moves that trust to the transit server.
 - With the default `nomad_var_path` (`nomad/jobs/<job name>`) the job reads its Variable through workload identity. A different path needs a Nomad ACL policy that grants the job read access on it.
+- TLS key and seal key files under `secrets/` keep the default 0644 mode and are visible only inside the task's container. A stricter mode breaks after the entrypoint drops privileges.
+- `BAO_ADDR` is not set in the task. `nomad alloc exec ... bao status` uses `https://127.0.0.1:8200`, so the certificate needs a 127.0.0.1 SAN.
 - TLS is required for clusters. `tls_disable` is allowed only with `count` 1 and is for testing. Without TLS, unseal keys and tokens travel in plain text.
 - The image start script starts as root, chowns the data directory and drops privileges. A cluster that restricts Docker capabilities must allow `CHOWN`, `SETUID` and `SETGID`.
 - Secrets reach the task through templates in `secrets/`. The pack puts none of them in environment variables.
 
 ## Limitations
 
-- Dynamic cluster ports that change on replacement are untested.
+- With `count` > 1 the cluster port is static 8201, so host port 8201 must be free on every node that can run the job. Raft keeps the stored peer address, so a replacement on a new dynamic port would be unreachable for the leader.
 - Migration between auto seals is not supported. See Seal migration.
 - When the transit server is unreachable at start, `bao server` exits and Nomad restarts or reschedules the allocation. See Seals.
 - `ramble pack run` cannot render the pack. See Quick start.
@@ -357,7 +372,7 @@ SMOKE_SUBNET=10.99.5.0/24 tests/smoke.sh   # if the default 172.29.83.0/24 is in
 
 Job
 
-- `job_name`: job name. Defaults to the pack name.
+- `job_name`: job name. Defaults to the pack name. Must match `[A-Za-z0-9-]`, start and end with a letter or digit and be at most 56 characters.
 - `region`: Nomad region for the job.
 - `datacenters`: eligible datacenters.
 - `count`: number of OpenBao servers. Must be 1, 3 or 5. Default 1.
@@ -366,18 +381,18 @@ Job
 
 TLS and secrets
 
-- `nomad_var_path`: path of the Nomad Variable. It holds `tls_cert`, `tls_key` and `tls_ca` (PEM). It also holds `static_seal_key` (and `static_seal_previous_key` while rotating) with a static seal, or `transit_seal_token` (and `transit_seal_ca` when `transit_tls_ca` is true) with a transit seal. Defaults to `nomad/jobs/<job name>`. Not needed when `tls_disable` is true.
+- `nomad_var_path`: path of the Nomad Variable. It holds `tls_cert`, `tls_key` and `tls_ca` (PEM). It also holds `static_seal_key` (and `static_seal_previous_key` while rotating) with a static seal, or `transit_seal_token` (and `transit_seal_ca` when `transit_tls_ca` is true) with a transit seal. Defaults to `nomad/jobs/<job name>`. Needed unless `tls_disable` is true and `seal_type` is shamir. Must be path segments of `[A-Za-z0-9_~-]` with no leading or trailing slash.
 - `tls_disable`: disable TLS on the API listener. For testing only. Allowed only with `count` 1. Default false.
 - `tls_servername`: server name nodes check on each other's certificate when joining over the API. Empty (default) verifies by IP, so the certificate needs IP SANs.
 
 Storage
 
-- `volume_source`: volume name for raft data. For `host`, the host volume name, which must exist on every eligible node. For `csi`, the base name, to which `per_alloc` appends the index. Default `openbao-data`.
+- `volume_source`: volume name for raft data. For `host`, the host volume name, which must exist on exactly `count` nodes. For `csi`, the base name, to which `per_alloc` appends the index. Default `openbao-data`.
 - `volume_type`: `host` (default) or `csi`. See Storage.
 
 Traefik
 
-- `traefik_host`: hostname for a Traefik TCP router with TLS passthrough. Empty (default) adds no tags. Must be a plain hostname. Refused with `tls_disable`. Needs `job_name` to match `[A-Za-z0-9_-]+`. The certificate must carry it as a SAN. See Traefik.
+- `traefik_host`: hostname for a Traefik TCP router with TLS passthrough. Empty (default) adds no tags. Must be a plain hostname. Refused with `tls_disable`. The certificate must carry it as a SAN. See Traefik.
 - `traefik_entrypoint`: Traefik entrypoint for the router. Default `https`, following nomad-traefik. Must match `[A-Za-z0-9_-]+`. Setting it without `traefik_host` fails.
 
 Seals

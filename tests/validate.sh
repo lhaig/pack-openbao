@@ -36,6 +36,8 @@ variant() {
     fail "$name: rendered file missing"; ls -R "$OUT/$name" | sed 's/^/       /'; return 1
   fi
   pass "$name: render"
+  # No ${ or %{ may survive into a rendered job: Nomad would interpolate it.
+  if grep -Eq '\$\{|%\{' "$(file_of "$name")"; then fail "$name: interpolation sequence in rendered job"; else pass "$name: no \${ or %{ in rendered job"; fi
   # nomad-pack formats its output, so this only catches what the formatter cannot normalise.
   if nomad fmt -check "$(file_of "$name")" >"$OUT/$name/fmt.log" 2>&1; then
     pass "$name: nomad fmt -check"
@@ -159,6 +161,7 @@ has defaults 'api_addr += "https://\{\{ env "NOMAD_ADDR_api" \}\}"'
 has defaults 'cluster_addr += "https://\{\{ env "NOMAD_ADDR_cluster" \}\}"'
 has defaults 'port "cluster"'
 has defaults 'to += 8201'
+lacks defaults 'static += 8201'
 has defaults 'cluster_address += "0\.0\.0\.0:8201"'
 has defaults 'tls_cert_file += "/secrets/tls\.crt"'
 has defaults 'tls_key_file += "/secrets/tls\.key"'
@@ -199,7 +202,10 @@ lacks defaults 'standbycode'
 has defaults 'health_check += "checks"'
 lacks defaults '^ *health_check += "manual"'
 has defaults 'operator += "distinct_hosts"'
-has defaults 'value += "true"'
+has_in_group defaults openbao 'operator += "distinct_hosts"'
+has_in_group defaults openbao 'operator += "distinct_hosts"$'
+distinct_pair() { group_body "$1" openbao | grep -E -A1 'operator += "distinct_hosts"' | grep -Eq 'value += "true"$'; }
+if distinct_pair defaults; then pass "defaults: distinct_hosts value is true"; else fail "defaults: distinct_hosts value is not true"; fi
 has defaults 'max_parallel += 1'
 has defaults 'auto_revert += false'
 count_is defaults 'change_mode += "noop"' 1
@@ -282,10 +288,14 @@ for n in 3 5; do
   has count$n 'leader_api_addr += "https://\{\{ \.Address \}\}:\{\{ \.Port \}\}"'
   has count$n 'leader_ca_cert_file += "/secrets/ca\.crt"'
   has count$n 'if ne \.AllocID \(env "NOMAD_ALLOC_ID"\)'
+  # The newline before retry_join must survive: a trim here would join it to the comment line.
+  has count$n 'if ne \.AllocID \(env "NOMAD_ALLOC_ID"\) \}\}$'
+  has count$n '^\{\{- end \}\}\{\{- end \}\}$'
   # tests/smoke.sh copies this self-skip when it derives node configs
   has count$n 'range nomadService "openbao" \}\}\{\{- if ne'
   lacks count$n '^ *leader_tls_servername +='
   has count$n 'operator += "distinct_hosts"'
+  has count$n 'static += 8201'
   has count$n '^ *health_check += "manual"'
   has count$n 'progress_deadline += "1h"'
   has count$n 'max_parallel += 1'
@@ -496,6 +506,24 @@ negative volume_type_empty 'volume_type must be host or csi' --var volume_type=
 negative tls_off_count3 'tls_disable.*count = 1' --var tls_disable=true --var count=3
 negative tls_off_count5 'tls_disable.*count = 1' --var tls_disable=true --var count=5
 
+# input gates: every value that lands in HCL or a template
+negative jobname_underscore 'job name must match' --var job_name=my_bao
+negative jobname_dot 'job name must match' --var job_name=a.b
+negative jobname_long 'job name must match' --var job_name=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+negative jobname_hyphen_end 'job name must match' --var job_name=bao-
+negative servername_template 'tls_servername must match' --var count=3 --var 'tls_servername={{env "X"}}'
+negative servername_interp 'tls_servername must match' --var count=3 --var 'tls_servername=${x}'
+negative varpath_quote 'nomad_var_path must be path segments' --var 'nomad_var_path=a"b'
+negative varpath_leading_slash 'nomad_var_path must be path segments' --var nomad_var_path=/x
+negative varpath_trailing_slash 'nomad_var_path must be path segments' --var nomad_var_path=x/
+negative volume_source_quote 'volume_source must match' --var 'volume_source=a"b'
+negative version_latest 'openbao_version' --var openbao_version=latest
+negative version_space 'openbao_version' --var 'openbao_version=1 2'
+negative region_quote 'region must match' --var 'region=a"b'
+negative image_space 'image must match' --var 'image=a b'
+negative image_quote 'image must match' --var 'image=a"b'
+variant gates_ok --var job_name=Bao-1 --var nomad_var_path=nomad/jobs/my_bao --var region=eu-west.1 --var image=registry.example:5000/team/openbao --var openbao_version=2.7.3-rc1
+
 # ---------------------------------------------------------------------------
 # examples: every vars file renders and validates; spot checks per file
 # ---------------------------------------------------------------------------
@@ -574,6 +602,20 @@ if nomad-pack render "$PACK_DIR" --render-output-template --var seal_type=transi
 if grep -q 'transit_seal' "$OUT/o1.log"; then fail "outputs: default mentions transit"; else pass "outputs: default has no transit note"; fi
 if nomad-pack render "$PACK_DIR" --render-output-template --var traefik_host=bao.example.com >"$OUT/o5.log" 2>&1 && grep -q 'BAO_ADDR=https://bao.example.com' "$OUT/o5.log" && grep -q 'SAN' "$OUT/o5.log" && ! grep -q '<no value>' "$OUT/o5.log"; then pass "outputs: traefik prints address"; else fail "outputs: traefik address"; fi
 if grep -q '^Traefik:' "$OUT/o1.log"; then fail "outputs: default mentions Traefik"; else pass "outputs: default has no Traefik note"; fi
+
+# docs: runbook accuracy and consistency
+if grep -Eq '<node[^>]*>:8200' "$PACK_DIR/README.md"; then fail "docs: README uses :8200 for a dynamic api port"; else pass "docs: README has no fixed :8200 node address"; fi
+if grep -q 'remove-peer' "$PACK_DIR/README.md"; then pass "docs: README covers removing a dead peer"; else fail "docs: README lacks remove-peer"; fi
+if grep -q 'on every eligible Nomad client\|on every eligible node' "$PACK_DIR/README.md" "$PACK_DIR/variables.hcl"; then fail "docs: volume advice says every eligible node"; else pass "docs: volume advice limited to count nodes"; fi
+if grep -q 'transit_seal_token' "$PACK_DIR/variables.hcl" && grep -q 'transit_seal_ca' "$PACK_DIR/variables.hcl"; then pass "docs: variables.hcl lists transit items"; else fail "docs: variables.hcl lacks transit items"; fi
+if grep -q 'Not needed when `tls_disable` is true' "$PACK_DIR/README.md"; then fail "docs: README says nomad_var_path unneeded with tls_disable alone"; else pass "docs: README nomad_var_path note corrected"; fi
+if grep -n 'job_name' "$PACK_DIR/README.md" | grep -q '\[A-Za-z0-9_-\]'; then fail "docs: README job name regex allows underscore"; else pass "docs: README job name regex has no underscore"; fi
+if grep -q '1 to 3 upgrade changes only' "$PACK_DIR/templates/openbao.nomad.tpl"; then fail "template: stale 1 to 3 comment"; else pass "template: no stale 1 to 3 comment"; fi
+if grep -q 'Scaling from 1 to 3 replaces node 0' "$PACK_DIR/README.md"; then pass "docs: README notes 1 to 3 scaling"; else fail "docs: README lacks 1 to 3 scaling note"; fi
+
+if nomad-pack render "$PACK_DIR" --render-output-template --var tls_disable=true --var seal_type=static --var static_seal_key_id=k1 >"$OUT/o6.log" 2>&1 && grep -q 'static_seal_key' "$OUT/o6.log" && ! grep -q 'must also hold' "$OUT/o6.log"; then pass "outputs: no 'also' when tls_disable"; else fail "outputs: 'also' with tls_disable"; fi
+if grep -q 'must also hold' "$OUT/o3.log"; then pass "outputs: static keeps 'also' with TLS"; else fail "outputs: static lost 'also' with TLS"; fi
+if nomad-pack render "$PACK_DIR" --render-output-template --var seal_type=transit --var transit_address=https://t.example:8200 --var transit_key_name=k --var transit_tls_ca=true >"$OUT/o7.log" 2>&1 && grep -q 'transit_seal_ca' "$OUT/o7.log" && grep -q 'transit_seal_token' "$OUT/o7.log"; then pass "outputs: transit_tls_ca names transit_seal_ca"; else fail "outputs: transit_seal_ca not named"; fi
 
 echo
 echo "passed: $PASSES  failed: $FAILS"
