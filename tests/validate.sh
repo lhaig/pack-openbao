@@ -161,6 +161,7 @@ has defaults 'count += 1$'
 has defaults 'BAO_CACERT += "/secrets/ca\.crt"'
 lacks defaults 'seal "'
 lacks defaults 'static_seal'
+lacks defaults 'transit_|seal "transit"'
 lacks defaults 'secrets/static-seal'
 lacks defaults 'disable_mlock'
 lacks defaults 'tls_disable'
@@ -349,9 +350,78 @@ count_is static_tls_off 'error_on_missing_key = true' 1
 has static_tls_off 'secrets/static-seal-current'
 lacks static_tls_off 'tls_cert_file'
 
+# transit seal: token (and optional CA) from the Nomad Variable into secrets/
+variant transit --var seal_type=transit --var transit_address=https://transit.example:8200 --var transit_key_name=autounseal
+has transit '^ *seal "transit" \{'
+count_is transit '^ *seal "' 1
+has transit 'address += "https://transit\.example:8200"'
+has transit 'key_name += "autounseal"'
+has transit 'mount_path += "transit/"'
+has transit 'token += "file:///secrets/transit-seal\.token"'
+has transit '\.transit_seal_token\.Value'
+has transit 'destination += "secrets/transit-seal\.token"'
+has transit 'end -\}\}$'
+count_is transit 'error_on_missing_key = true' 4
+count_is transit 'change_mode += "noop"' 2
+count_is transit 'change_signal += "SIGHUP"' 3
+lacks transit 'tls_ca_cert'
+lacks transit '^ *namespace'
+lacks transit 'tls_server_name'
+lacks transit 'transit_seal_ca'
+lacks transit 'static_seal'
+lacks transit 'TRANSIT_WRAPPER|VAULT_TRANSIT|BAO_TOKEN'
+has transit 'health_check += "checks"'
+seal_top_level transit
+no_secret_in_env transit
+
+variant transit_ca_ns --var seal_type=transit --var transit_address=https://transit.example:8200 --var transit_key_name=autounseal --var transit_tls_ca=true --var transit_namespace=team/a --var transit_tls_server_name=transit.example
+has transit_ca_ns 'tls_ca_cert += "/secrets/transit-seal-ca\.crt"'
+has transit_ca_ns '\.transit_seal_ca\.Value'
+has transit_ca_ns 'destination += "secrets/transit-seal-ca\.crt"'
+has transit_ca_ns 'namespace += "team/a"'
+has transit_ca_ns 'tls_server_name += "transit\.example"'
+count_is transit_ca_ns 'error_on_missing_key = true' 5
+count_is transit_ca_ns 'change_mode += "noop"' 3
+seal_top_level transit_ca_ns
+no_secret_in_env transit_ca_ns
+
+variant transit_mount --var seal_type=transit --var transit_address=https://transit.example:8200 --var transit_key_name=autounseal --var transit_mount_path=kms/unseal
+has transit_mount 'mount_path += "kms/unseal"'
+
+variant transit_count3 --var seal_type=transit --var transit_address=https://transit.example:8200 --var transit_key_name=autounseal --var count=3
+has transit_count3 '^ *health_check += "manual"'
+has transit_count3 '^ *retry_join \{'
+join_in_raft transit_count3
+seal_top_level transit_count3
+no_secret_in_env transit_count3
+
+variant transit_tls_off --var seal_type=transit --var transit_address=http://127.0.0.1:8200 --var transit_key_name=autounseal --var tls_disable=true
+has transit_tls_off '^ *seal "transit" \{'
+count_is transit_tls_off 'error_on_missing_key = true' 1
+has transit_tls_off 'secrets/transit-seal\.token'
+lacks transit_tls_off 'tls_cert_file'
+seal_top_level transit_tls_off
+no_secret_in_env transit_tls_off
+
+negative transit_no_addr 'transit_address' --var seal_type=transit --var transit_key_name=k
+negative transit_no_key 'transit_key_name' --var seal_type=transit --var transit_address=https://t.example:8200
+negative transit_http_with_tls 'https://' --var seal_type=transit --var transit_address=http://t.example:8200 --var transit_key_name=k
+negative transit_bad_addr 'transit_address' --var seal_type=transit --var 'transit_address=https://x"y' --var transit_key_name=k
+negative transit_bad_addr_interp 'transit_address' --var seal_type=transit --var 'transit_address=https://${a}' --var transit_key_name=k
+negative transit_bad_key 'transit_key_name' --var seal_type=transit --var transit_address=https://t.example:8200 --var 'transit_key_name=a b'
+negative transit_bad_mount 'transit_mount_path' --var seal_type=transit --var transit_address=https://t.example:8200 --var transit_key_name=k --var 'transit_mount_path=a"b'
+negative transit_bad_ns 'transit_namespace' --var seal_type=transit --var transit_address=https://t.example:8200 --var transit_key_name=k --var 'transit_namespace=a"b'
+negative transit_bad_sni 'transit_tls_server_name' --var seal_type=transit --var transit_address=https://t.example:8200 --var transit_key_name=k --var 'transit_tls_server_name=a b'
+negative addr_without_transit 'seal_type' --var transit_address=https://t.example:8200
+negative key_without_transit 'seal_type' --var transit_key_name=k
+negative ca_without_transit 'seal_type' --var transit_tls_ca=true
+negative mount_without_transit 'seal_type' --var transit_mount_path=x/
+negative ns_without_transit 'seal_type' --var transit_namespace=a
+negative sni_without_transit 'seal_type' --var transit_tls_server_name=a.example
+negative static_id_with_transit 'static_seal_key_id' --var seal_type=transit --var transit_address=https://t.example:8200 --var transit_key_name=k --var static_seal_key_id=k1
+
 negative seal_type_bad 'seal_type must be shamir, static or transit' --var seal_type=awskms
 negative seal_type_empty 'seal_type must be shamir, static or transit' --var seal_type=
-negative seal_type_transit 'transit.*not yet supported' --var seal_type=transit
 negative static_no_id 'static_seal_key_id' --var seal_type=static
 negative key_id_without_static 'seal_type' --var static_seal_key_id=k1
 negative prev_id_without_static 'seal_type' --var static_seal_previous_key_id=k0
@@ -395,6 +465,8 @@ if nomad-pack render "$PACK_DIR" --render-output-template >"$OUT/o1.log" 2>&1 &&
 if nomad-pack render "$PACK_DIR" --render-output-template --var tls_disable=true >"$OUT/o2.log" 2>&1 && grep -q 'WARNING: TLS is disabled' "$OUT/o2.log"; then pass "outputs: tls_disable warns"; else fail "outputs: tls_disable warning"; fi
 if nomad-pack render "$PACK_DIR" --render-output-template --var seal_type=static --var static_seal_key_id=k1 >"$OUT/o3.log" 2>&1 && grep -q 'static_seal_key' "$OUT/o3.log" && ! grep -q '<no value>' "$OUT/o3.log"; then pass "outputs: static names static_seal_key"; else fail "outputs: static seal note"; fi
 if grep -q 'static_seal_key' "$OUT/o1.log"; then fail "outputs: default mentions static seal"; else pass "outputs: default has no static seal note"; fi
+if nomad-pack render "$PACK_DIR" --render-output-template --var seal_type=transit --var transit_address=https://t.example:8200 --var transit_key_name=k >"$OUT/o4.log" 2>&1 && grep -q 'transit_seal_token' "$OUT/o4.log" && ! grep -q 'transit_seal_ca' "$OUT/o4.log" && ! grep -q '<no value>' "$OUT/o4.log"; then pass "outputs: transit names transit_seal_token"; else fail "outputs: transit seal note"; fi
+if grep -q 'transit_seal' "$OUT/o1.log"; then fail "outputs: default mentions transit"; else pass "outputs: default has no transit note"; fi
 
 echo
 echo "passed: $PASSES  failed: $FAILS"

@@ -77,7 +77,7 @@ variable "tls_servername" {
 // -----------------------------------------------------------------------------
 
 variable "seal_type" {
-  description = "shamir (default, manual unseal, no seal block), static (auto-unseal from a key held in the Nomad Variable) or transit (not yet supported)."
+  description = "shamir (default, manual unseal, no seal block), static (auto-unseal from a key held in the Nomad Variable) or transit (auto-unseal through a transit mount on another OpenBao or Vault; token from the Nomad Variable)."
   type        = string
   default     = "shamir"
 }
@@ -92,4 +92,40 @@ variable "static_seal_previous_key_id" {
   description = "Id of the previous static seal key, set only while rotating. Needs the Nomad Variable item static_seal_previous_key. Must differ from static_seal_key_id."
   type        = string
   default     = ""
+}
+
+variable "transit_address" {
+  description = "URL of the transit server, host and optional port, no path. Required when seal_type is transit. Must be https:// unless tls_disable is true."
+  type        = string
+  default     = ""
+}
+
+variable "transit_mount_path" {
+  description = "Mount path of the transit secrets engine on the transit server. Only with seal_type transit."
+  type        = string
+  default     = "transit/"
+}
+
+variable "transit_key_name" {
+  description = "Name of the transit key used to wrap the root key. Required when seal_type is transit; letters, digits, dot, underscore and hyphen only."
+  type        = string
+  default     = ""
+}
+
+variable "transit_namespace" {
+  description = "Namespace of the transit mount on the transit server. Optional; only with seal_type transit."
+  type        = string
+  default     = ""
+}
+
+variable "transit_tls_server_name" {
+  description = "Server name used to verify the transit server certificate. Optional; only with seal_type transit."
+  type        = string
+  default     = ""
+}
+
+variable "transit_tls_ca" {
+  description = "When true, the Nomad Variable item transit_seal_ca is written to secrets/ and set as tls_ca_cert, in addition to the system roots. Only with seal_type transit."
+  type        = bool
+  default     = false
 }

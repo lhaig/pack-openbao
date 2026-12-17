@@ -95,7 +95,37 @@ is only allowed with a single node, and the seal variables must be consistent.
 [[- fail (printf "seal_type must be shamir, static or transit; got %q" (var "seal_type" .)) -]]
 [[- end -]]
 [[- if eq (var "seal_type" .) "transit" -]]
-[[- fail "seal_type transit is not yet supported" -]]
+[[- /* These values are rendered inside an HCL heredoc that Nomad and then
+consul-template parse, so a quote, ${ or {{ must never get through. */ -]]
+[[- if not (var "transit_address" .) -]]
+[[- fail "seal_type transit requires transit_address" -]]
+[[- end -]]
+[[- if not (regexMatch "^https?://(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?/?$" (var "transit_address" .)) -]]
+[[- fail (printf "transit_address must be a http(s) URL with host and optional port, no path; got %q" (var "transit_address" .)) -]]
+[[- end -]]
+[[- if and (hasPrefix "http://" (var "transit_address" .)) (not (var "tls_disable" .)) -]]
+[[- fail "transit_address must use https:// (the seal token is sent on every request); http is allowed only with tls_disable = true" -]]
+[[- end -]]
+[[- if not (var "transit_key_name" .) -]]
+[[- fail "seal_type transit requires transit_key_name" -]]
+[[- end -]]
+[[- if not (regexMatch "^[A-Za-z0-9._-]+$" (var "transit_key_name" .)) -]]
+[[- fail (printf "transit_key_name must match [A-Za-z0-9._-]+; got %q" (var "transit_key_name" .)) -]]
+[[- end -]]
+[[- if not (regexMatch "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/?$" (var "transit_mount_path" .)) -]]
+[[- fail (printf "transit_mount_path must be path segments of [A-Za-z0-9._-]; got %q" (var "transit_mount_path" .)) -]]
+[[- end -]]
+[[- if and (var "transit_namespace" .) (not (regexMatch "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/?$" (var "transit_namespace" .))) -]]
+[[- fail (printf "transit_namespace must be path segments of [A-Za-z0-9._-]; got %q" (var "transit_namespace" .)) -]]
+[[- end -]]
+[[- if and (var "transit_tls_server_name" .) (not (regexMatch "^[A-Za-z0-9.-]+$" (var "transit_tls_server_name" .))) -]]
+[[- fail (printf "transit_tls_server_name must match [A-Za-z0-9.-]+; got %q" (var "transit_tls_server_name" .)) -]]
+[[- end -]]
+[[- else -]]
+[[- /* Keep the mount_path default here in step with variables.hcl. */ -]]
+[[- if or (var "transit_address" .) (var "transit_key_name" .) (var "transit_namespace" .) (var "transit_tls_server_name" .) (var "transit_tls_ca" .) (ne (var "transit_mount_path" .) "transit/") -]]
+[[- fail "transit_* variables apply only with seal_type = transit; set seal_type" -]]
+[[- end -]]
 [[- end -]]
 [[- if eq (var "seal_type" .) "static" -]]
 [[- if not (var "static_seal_key_id" .) -]]
@@ -121,8 +151,9 @@ is only allowed with a single node, and the seal variables must be consistent.
 
 ## `seal_stanza` helper
 
-The one place seal blocks are rendered. shamir prints nothing. static points
-at key files written by `seal_key_template`.
+The one place seal blocks are rendered. shamir prints nothing. static and transit point
+at files written by `seal_key_template`. token is read through file://
+without trimming; tls_ca_cert is a plain path, not file://.
 
 */ -]]
 
@@ -135,6 +166,23 @@ at key files written by `seal_key_template`.
 [[- if var "static_seal_previous_key_id" . ]]
             previous_key_id = [[ var "static_seal_previous_key_id" . | quote ]]
             previous_key    = "file:///secrets/static-seal-previous.key"
+[[- end ]]
+          }
+[[- else if eq (var "seal_type" .) "transit" ]]
+
+          seal "transit" {
+            address         = [[ var "transit_address" . | quote ]]
+            mount_path      = [[ var "transit_mount_path" . | quote ]]
+            key_name        = [[ var "transit_key_name" . | quote ]]
+            token           = "file:///secrets/transit-seal.token"
+[[- if var "transit_namespace" . ]]
+            namespace       = [[ var "transit_namespace" . | quote ]]
+[[- end ]]
+[[- if var "transit_tls_server_name" . ]]
+            tls_server_name = [[ var "transit_tls_server_name" . | quote ]]
+[[- end ]]
+[[- if var "transit_tls_ca" . ]]
+            tls_ca_cert     = "/secrets/transit-seal-ca.crt"
 [[- end ]]
           }
 [[- end ]]

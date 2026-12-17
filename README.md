@@ -10,14 +10,22 @@ A Nomad Pack that runs OpenBao, a community fork of Vault, as a Nomad job.
 - `count`: number of OpenBao servers; must be 1, 3 or 5. Default 1.
 - `image`: container image repository.
 - `openbao_version`: pinned image tag.
-- `nomad_var_path`: path of the Nomad Variable holding `tls_cert`, `tls_key` and `tls_ca` (PEM), plus `static_seal_key` (and `static_seal_previous_key` while rotating) with a static seal; defaults to `nomad/jobs/<job name>`. Not needed when `tls_disable` is true.
+- `nomad_var_path`: path of the Nomad Variable holding `tls_cert`, `tls_key` and `tls_ca` (PEM), plus `static_seal_key` (and `static_seal_previous_key` while rotating) with a static seal, or `transit_seal_token` (and `transit_seal_ca` when `transit_tls_ca` is true) with a transit seal; defaults to `nomad/jobs/<job name>`. Not needed when `tls_disable` is true.
 - `tls_disable`: disable TLS on the API listener. For testing only; allowed only with `count` = 1. Default false.
 - `volume_source`: volume name for raft data. For `host`, the host volume name, which must exist on every eligible node. For `csi`, the base name; `per_alloc` appends the index. Default `openbao-data`.
 - `volume_type`: `host` (default) or `csi`. See Storage.
 - `tls_servername`: server name nodes check on each other's certificate when joining over the API. Empty (default) verifies by IP, so the certificate needs IP SANs.
-- `seal_type`: `shamir` (default, no seal block, manual unseal), `static` (auto-unseal from a key in the Nomad Variable) or `transit` (rejected at render time: not yet supported).
+- `seal_type`: `shamir` (default, no seal block, manual unseal), `static` (auto-unseal from a key in the Nomad Variable) or `transit` (auto-unseal through a transit key on another OpenBao or Vault).
 - `static_seal_key_id`: id of the current static seal key. Required and non-empty with `seal_type = static`; letters, digits, `.`, `_` and `-` only. Setting it with another seal type fails.
 - `static_seal_previous_key_id`: id of the previous key, set only during rotation. Must differ from `static_seal_key_id`.
+- `transit_address`: URL of the transit server, host and optional port, no path. Required with `seal_type = transit`. Must be `https://` because the seal token is sent on every request; `http://` is accepted only with `tls_disable = true`.
+- `transit_mount_path`: mount path of the transit engine; default `transit/`.
+- `transit_key_name`: transit key that wraps the root key. Required with `seal_type = transit`; letters, digits, `.`, `_` and `-` only.
+- `transit_namespace`: namespace of the transit mount. Optional.
+- `transit_tls_server_name`: server name used to verify the transit certificate. Optional.
+- `transit_tls_ca`: when true, the Variable item `transit_seal_ca` is written to `secrets/` and set as `tls_ca_cert`. Default false.
+
+All `transit_*` variables are rejected unless `seal_type = transit`. Values are checked at render time against fixed character sets, because they are written into the job's config template.
 
 ## Static seal
 
@@ -43,6 +51,44 @@ Rotation:
 Shamir to static migration is manual; the pack does not automate it. Deploy with `seal_type = static`; each replaced node comes up sealed. Run `bao operator unseal -migrate` with the Shamir keys on each node, standbys first, then step down the active node. See seal migration in the OpenBao documentation: <https://openbao.org/docs/concepts/seal/>.
 
 With `count` > 1 the update gate stays manual with a static seal: nodes unseal themselves, but the TCP check cannot see a node left sealed by a wrong key, key id or key file, and a timer gate would roll that fault onto the next node. Check `bao status` and `bao operator raft list-peers`, then mark the node healthy.
+
+## Transit seal
+
+With `seal_type = transit` each node renders `seal "transit"` with `address`, `mount_path`, `key_name` and `token = "file:///secrets/transit-seal.token"`. OpenBao reads the token from the file without trimming it, so the pack writes the Variable item `transit_seal_token` with `trimSpace` and no trailing newline, with `error_on_missing_key = true`. The token never goes into an environment variable. With `transit_tls_ca = true` the item `transit_seal_ca` (PEM) is written to `secrets/transit-seal-ca.crt` and set as `tls_ca_cert`. The CA is added to the system roots, not substituted for them. With TLS on, `BAO_CACERT` also reaches the transit client, so the cluster CA is trusted for the transit server as well.
+
+Both templates use `change_mode = "noop"`: the token and CA are read once at startup and renewed inside the process. A restart on a Variable write would restart every node at once, and a bad token would take down the whole cluster. To rotate, write the new item, then run `nomad alloc restart` on one node at a time.
+
+Policy for the token, on the transit server (`transit/` and `autounseal` are the defaults to replace with `transit_mount_path` and `transit_key_name`):
+
+```hcl
+path "transit/encrypt/autounseal" {
+  capabilities = ["update"]
+}
+
+path "transit/decrypt/autounseal" {
+  capabilities = ["update"]
+}
+```
+
+Create an orphan, periodic token and keep the `default` policy, which allows `auth/token/renew-self`:
+
+```
+bao token create -orphan -period=24h -policy=autounseal
+```
+
+The seal wrapper renews the token itself. At startup it calls renew-self once; if that fails (non-periodic token, no renew-self) it logs that renewal is disabled and never retries, and the token then expires silently. All nodes share one token, so any running node keeps it alive. If every node is down for longer than the period the token expires, and you must write a new `transit_seal_token` and restart the nodes.
+
+When the transit server is down:
+
+- At startup the wrapper makes a test encrypt call. If it fails, `bao server` exits with "Error configuring seal" and Nomad applies the restart policy: a few local restarts, then the allocation fails and is rescheduled. An unreachable address can take minutes to fail because the client retries and has a 60 second timeout.
+- If transit answers at startup but decrypt fails later in startup, the process stays up, sealed, and retries every 5 seconds.
+- A node that is already unsealed stays unsealed when transit goes away.
+
+Do not run the transit server on the cluster it unseals. A follow-up could tune the `restart` block for this case; the pack does not change it.
+
+Shamir to transit migration is manual, as with static: deploy with `seal_type = transit`, then run `bao operator unseal -migrate` with the Shamir keys on each node, standbys first, then step down the active node. Migration between auto seals (static to transit or back) is not supported by the pack: it needs both seal blocks in the config, the old one with `disabled = "true"`. See <https://openbao.org/docs/concepts/seal/>.
+
+With `count` > 1 the update gate stays manual with a transit seal, for the same reason as with static: a wrong key name or missing policy makes the process exit, and a decrypt failure leaves a node sealed while the TCP check passes. A timer gate would roll the same fault onto the next node.
 
 ## Storage
 

@@ -24,10 +24,11 @@ job [[ template "job_name" . ]] {
     # {"HealthyAllocationIDs":["<alloc id>"]}. This applies to the first deploy
     # too. Past progress_deadline the deployment fails; with auto_revert false
     # the remaining old nodes keep running. count 1 has no quorum to protect
-    # and keeps the check gate. This holds with a static seal too: nodes
-    # unseal themselves, so no unseal step remains, but a wrong key, key id or
-    # key file leaves a node sealed while the TCP check still passes, and a
-    # timer gate would roll the same fault onto the next node. Check
+    # and keeps the check gate. This holds with a static or transit seal too:
+    # nodes unseal themselves, but a wrong static key or a transit decrypt
+    # failure leaves a node sealed while the TCP check still passes (a bad
+    # transit address, key name or policy makes the process exit instead), and
+    # a timer gate would roll the same fault onto the next node. Check
     # `bao status` and `raft list-peers`, then mark the node healthy.
     update {
       max_parallel = 1
@@ -217,6 +218,21 @@ job [[ template "job_name" . ]] {
 [[- if var "static_seal_previous_key_id" . ]]
 
 [[ template "seal_key_template" (dict "ctx" . "item" "static_seal_previous_key" "dest" "secrets/static-seal-previous.key") ]]
+[[- end ]]
+[[- else if eq (var "seal_type" .) "transit" ]]
+
+      # Transit seal token (and CA), outside the TLS conditional. The token is
+      # read once at startup and renewed inside the process, so change_mode is
+      # noop: a restart on a Variable write would restart every node at once,
+      # and a bad token would take the whole cluster down. To rotate, write
+      # the new item, then run `nomad alloc restart` on one node at a time.
+      # The CA template exists only when transit_tls_ca is set, so no optional
+      # Variable item is ever templated. BAO_CACERT (TLS on) also reaches the
+      # transit client; it adds to the system roots, so this is harmless.
+[[ template "seal_key_template" (dict "ctx" . "item" "transit_seal_token" "dest" "secrets/transit-seal.token") ]]
+[[- if var "transit_tls_ca" . ]]
+
+[[ template "seal_key_template" (dict "ctx" . "item" "transit_seal_ca" "dest" "secrets/transit-seal-ca.crt") ]]
 [[- end ]]
 [[- end ]]
 [[ if not (var "tls_disable" .) ]]
