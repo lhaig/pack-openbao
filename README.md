@@ -12,8 +12,32 @@ A Nomad Pack that runs OpenBao, a community fork of Vault, as a Nomad job.
 - `openbao_version`: pinned image tag.
 - `nomad_var_path`: path of the Nomad Variable holding `tls_cert`, `tls_key` and `tls_ca` (PEM); defaults to `nomad/jobs/<job name>`. Not needed when `tls_disable` is true.
 - `tls_disable`: disable TLS on the API listener. For testing only; allowed only with `count` = 1. Default false.
-- `volume_source`: name of the Nomad host volume for raft data; it must exist with the same name on every node. Default `openbao-data`.
+- `volume_source`: volume name for raft data. For `host`, the host volume name, which must exist on every eligible node. For `csi`, the base name; `per_alloc` appends the index. Default `openbao-data`.
+- `volume_type`: `host` (default) or `csi`. See Storage.
 - `tls_servername`: server name nodes check on each other's certificate when joining over the API. Empty (default) verifies by IP, so the certificate needs IP SANs.
+
+## Storage
+
+- `host` (default): one host volume named `volume_source` on every eligible node, mounted at `/openbao/file`. The data belongs to that host.
+- `csi`: create `count` volumes named `<volume_source>[0]` to `<volume_source>[count-1]` in the job namespace, each with access mode `single-node-writer` and attachment mode `file-system`. The job uses `per_alloc`, so allocation N mounts index N. Example spec for index 0 (`nomad volume create`, adjust `plugin_id` and parameters for your driver; repeat for each index):
+
+```
+id        = "openbao-data[0]"
+name      = "openbao-data[0]"
+type      = "csi"
+plugin_id = "<plugin id>"
+
+capability {
+  access_mode     = "single-node-writer"
+  attachment_mode = "file-system"
+}
+```
+
+- Node IDs are not set in the config. OpenBao generates one and stores it in the raft directory, so a node keeps its identity with its data. `bao operator raft list-peers` therefore shows UUIDs; identify peers by address.
+- A node removed from the raft cluster keeps its old data. Wipe its volume before that host or volume is reused.
+- The image start script chowns `/openbao/file`. A CSI driver that refuses chown (for example NFS with root_squash) breaks start-up.
+- Do not add canaries to the update block: Nomad rejects them with `per_alloc`.
+- The full runbook is planned separately.
 
 ## Services
 

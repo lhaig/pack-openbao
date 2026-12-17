@@ -55,9 +55,15 @@ variable "tls_disable" {
 }
 
 variable "volume_source" {
-  description = "Name of the Nomad host volume for raft data. It must exist with the same name on every node that can run the job."
+  description = "Volume name for raft data. host: the host volume name, which must exist on every node that can run the job. csi: the base name; per_alloc adds an index, so volumes <volume_source>[0] to [count-1] must exist."
   type        = string
   default     = "openbao-data"
+}
+
+variable "volume_type" {
+  description = "host (a Nomad host volume with the same name on every node) or csi (CSI volumes named <volume_source>[0..count-1], one per alloc)"
+  type        = string
+  default     = "host"
 }
 
 variable "tls_servername" {

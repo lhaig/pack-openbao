@@ -109,14 +109,17 @@ lacks defaults 'entrypoint'
 has defaults 'datacenters += \["\*"\]'
 has defaults 'user += "root"'
 has defaults 'volume "openbao-data"'
-has defaults 'type += "host"'
+has defaults '^ *type += "host"'
+count_is defaults '^ *type += "host"' 1
+lacks defaults '^ *per_alloc'
+lacks defaults '^ *attachment_mode'
+lacks defaults '^ *access_mode'
 has defaults 'source += "openbao-data"'
 has defaults 'read_only += false'
 has defaults 'destination += "/openbao/file"'
 has defaults 'storage "raft"'
 has defaults 'path += "/openbao/file/raft"'
-has defaults 'node_id += "openbao-\{\{ env "NOMAD_ALLOC_INDEX" \}\}"'
-lacks defaults 'node_id.*NOMAD_ALLOC_ID'
+lacks defaults '^ *node_id'
 has defaults 'api_addr += "https://\{\{ env "NOMAD_ADDR_api" \}\}"'
 has defaults 'cluster_addr += "https://\{\{ env "NOMAD_ADDR_cluster" \}\}"'
 has defaults 'port "cluster"'
@@ -182,6 +185,25 @@ has var_path 'nomadVar "secret/openbao"'
 variant volume_custom --var volume_source=bao-raft
 has volume_custom 'source += "bao-raft"'
 
+# csi storage: per_alloc volumes <source>[N]
+for v in csi csi_count3; do
+  case $v in
+    csi) vargs="--var volume_type=csi"; src=openbao-data ;;
+    *)   vargs="--var volume_type=csi --var count=3 --var volume_source=bao-raft"; src=bao-raft ;;
+  esac
+  variant $v $vargs
+  has $v '^ *type += "csi"'
+  has $v '^ *per_alloc += true'
+  has $v '^ *attachment_mode += "file-system"'
+  has $v '^ *access_mode += "single-node-writer"'
+  has $v "^ *source += \"$src\""
+  has $v 'destination += "/openbao/file"'
+  lacks $v '^ *type += "host"'
+  lacks $v '^ *node_id'
+done
+has csi_count3 '^ *retry_join \{'
+has csi_count3 'distinct_hosts'
+
 # tls_disable is a test-only mode, allowed with count = 1
 variant tls_off --var tls_disable=true
 has tls_off 'tls_disable += true'
@@ -211,7 +233,7 @@ for n in 3 5; do
   variant count$n --var count=$n
   has count$n "count += $n\$"
   count_is count$n 'name += "openbao-active"$' 2
-  lacks count$n 'node_id.*NOMAD_ALLOC_ID'
+  lacks count$n '^ *node_id'
   has count$n '^ *retry_join \{'
   has count$n 'nomadService "openbao"'
   lacks count$n 'nomadService "openbao-active"'
@@ -240,6 +262,8 @@ has servername 'leader_tls_servername += "bao\.example\.internal"'
 negative count_2 'count must be 1, 3 or 5' --var count=2
 negative count_4 'count must be 1, 3 or 5' --var count=4
 negative count_0 'count must be 1, 3 or 5' --var count=0
+negative volume_type_bad 'volume_type must be host or csi' --var volume_type=nfs
+negative volume_type_empty 'volume_type must be host or csi' --var volume_type=
 negative tls_off_count3 'tls_disable.*count = 1' --var tls_disable=true --var count=3
 negative tls_off_count5 'tls_disable.*count = 1' --var tls_disable=true --var count=5
 

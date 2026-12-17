@@ -115,10 +115,19 @@ job [[ template "job_name" . ]] {
       }
     }
 
+    # host: one host volume with this name on every node; the data belongs to
+    # that host. csi: per_alloc makes alloc N use <source>[N]. Nomad rejects
+    # per_alloc together with canaries, so do not add canary to the update
+    # block. The volume's own create spec sets mount options and fs type.
     volume "openbao-data" {
-      type      = "host"
+      type      = "[[ var "volume_type" . ]]"
       source    = "[[ var "volume_source" . ]]"
       read_only = false
+[[- if eq (var "volume_type" .) "csi" ]]
+      per_alloc       = true
+      attachment_mode = "file-system"
+      access_mode     = "single-node-writer"
+[[- end ]]
     }
 
     task "openbao" {
@@ -180,7 +189,12 @@ job [[ template "job_name" . ]] {
 
           storage "raft" {
             path    = "/openbao/file/raft"
-            node_id = "openbao-{{ env "NOMAD_ALLOC_INDEX" }}"
+            # No node_id here. A configured node_id overrides the one stored in
+            # the raft directory, so an alloc index could clash with the raft
+            # data of another index on a shared host volume. Left unset,
+            # OpenBao generates a UUID once and stores it in
+            # /openbao/file/raft/node-id, so identity follows the data volume.
+            # list-peers therefore shows UUIDs; map peers by address.
 [[- if gt (int (var "count" .)) 1 ]]
 {{- range nomadService "[[ template "job_id" . ]]" }}{{- if ne .AllocID (env "NOMAD_ALLOC_ID") }}
             retry_join {
