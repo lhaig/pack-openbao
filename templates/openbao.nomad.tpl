@@ -15,22 +15,16 @@ job [[ template "job_name" . ]] {
       value    = "true"
     }
 
-    # Rolling updates and quorum. Native checks cannot see seal state under
-    # TLS, and a sealed Shamir node does not take part in raft, so a gate based
-    # on "listener up" or on a timer could replace node N+1 while node N is
-    # still sealed and lose quorum.
-    # count > 1: health_check = "manual". Nomad replaces one node and waits.
-    # The operator unseals it, confirms it is back in
-    # `bao operator raft list-peers`, then marks it healthy with
-    # PUT /v1/deployment/allocation-health/<deployment id>
-    # {"HealthyAllocationIDs":["<alloc id>"]}. If nobody does before
-    # progress_deadline the deployment fails; with auto_revert false that only
-    # stops the rollout and leaves the remaining old nodes running.
-    # Limits: every deployment of a multi-node job needs one manual step per
-    # node, including the first (all nodes are placed at once; mark each after
-    # init and unseal, or the deployment fails after 1h with no harm done).
-    # Count 1 has no quorum to protect and keeps the check gate. Auto-unseal
-    # seals could use "checks" with min_healthy_time instead.
+    # Quorum gate. Native checks cannot see seal state under TLS, and a sealed
+    # Shamir node is not a raft voter, so a "listener up" or timer gate could
+    # replace node N+1 while node N is still sealed and lose quorum.
+    # count > 1 uses manual health: Nomad replaces one node and waits until the
+    # operator unseals it, sees it in `bao operator raft list-peers`, and marks
+    # it healthy with PUT /v1/deployment/allocation-health/<deployment id>
+    # {"HealthyAllocationIDs":["<alloc id>"]}. This applies to the first deploy
+    # too. Past progress_deadline the deployment fails; with auto_revert false
+    # the remaining old nodes keep running. count 1 has no quorum to protect
+    # and keeps the check gate.
     update {
       max_parallel = 1
 [[- if gt (int (var "count" .)) 1 ]]
@@ -153,21 +147,16 @@ job [[ template "job_name" . ]] {
       }
 
       # Shamir seal: no seal block is rendered.
-      # change_mode is noop on purpose. With count > 1 this template reads
-      # nomadService, so a peer appearing or disappearing re-renders it, and
-      # the default "restart" would restart every node and reseal it. OpenBao
-      # reads retry_join only at startup, and only for a node with an empty
-      # raft directory; a node with raft data uses its stored peers. SIGHUP
-      # does not reload storage config. With noop the file on disk still
-      # updates, so a later restart sees the current peers.
-      # nomadService returns an empty list when no peer is registered, so the
-      # first render does not block. On the first deploy the nodes start
-      # together, so most nodes render before their peers register and have
-      # no join targets: restart such an alloc (safe, it is uninitialised) or run
-      # `bao operator raft join`.
-      # retry_join uses the <job> service (every node, sealed or not), never
-      # <job>-active, and skips this alloc. leader_tls_servername is set only
-      # when tls_servername is; otherwise joins verify by IP, so the
+      # change_mode is noop: with count > 1 this template reads nomadService,
+      # and "restart" would restart and reseal every node whenever a peer
+      # appears or goes. OpenBao reads retry_join only at startup with an empty
+      # raft directory, and SIGHUP does not reload storage, so noop loses
+      # nothing; the file on disk still tracks the current peers.
+      # An empty nomadService does not block, so on a first deploy most nodes
+      # render with few or no join targets: restart such an alloc (safe, it is
+      # uninitialised) or run `bao operator raft join`.
+      # retry_join uses <job> (every node, sealed or not), never <job>-active,
+      # and skips this alloc. Without tls_servername joins verify by IP, so the
       # certificate needs IP SANs.
       template {
         data        = <<-EOT

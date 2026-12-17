@@ -37,7 +37,6 @@ capability {
 - A node removed from the raft cluster keeps its old data. Wipe its volume before that host or volume is reused.
 - The image start script chowns `/openbao/file`. A CSI driver that refuses chown (for example NFS with root_squash) breaks start-up.
 - Do not add canaries to the update block: Nomad rejects them with `per_alloc`.
-- The full runbook is planned separately.
 
 ## Services
 
@@ -62,4 +61,4 @@ curl -X PUT -H "X-Nomad-Token: $NOMAD_TOKEN" \
   $NOMAD_ADDR/v1/deployment/allocation-health/<deployment id>
 ```
 
-The first deployment needs the same step per node. If nothing is marked within one hour the deployment fails and the remaining nodes keep running. A full runbook is still to come.
+The first deployment needs the same step per node. If nothing is marked within one hour the deployment fails and the remaining nodes keep running.
