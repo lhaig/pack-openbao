@@ -25,21 +25,16 @@ job [[ template "job_name" . ]] {
       value    = "true"
     }
 
-    # Quorum gate. Native checks cannot see seal state under TLS, and a sealed
-    # Shamir node is not a raft voter, so a "listener up" or timer gate could
-    # replace node N+1 while node N is still sealed and lose quorum.
-    # count > 1 uses manual health: Nomad replaces one node and waits until the
-    # operator unseals it, sees it in `bao operator raft list-peers`, and marks
-    # it healthy with PUT /v1/deployment/allocation-health/<deployment id>
-    # {"HealthyAllocationIDs":["<alloc id>"]}. This applies to the first deploy
-    # too. Past progress_deadline the deployment fails; with auto_revert false
-    # the remaining old nodes keep running. count 1 has no quorum to protect
-    # and keeps the check gate. This holds with a static or transit seal too:
-    # nodes unseal themselves, but a wrong static key or a transit decrypt
-    # failure leaves a node sealed while the TCP check still passes (a bad
-    # transit address, key name or policy makes the process exit instead), and
-    # a timer gate would roll the same fault onto the next node. Check
-    # `bao status` and `raft list-peers`, then mark the node healthy.
+    # Quorum gate. Native checks cannot see seal state under TLS, so a
+    # "listener up" or timer gate could replace node N+1 while node N is still
+    # sealed (not a raft voter) and lose quorum. count > 1 therefore uses
+    # manual health, also on the first deploy and with static or transit seals
+    # (a wrong static key or a transit decrypt failure also leaves a node
+    # sealed behind a passing TCP check). The operator checks `bao status` and
+    # `raft list-peers`, then marks the alloc healthy via
+    # PUT /v1/deployment/allocation-health/<deployment id>. Past
+    # progress_deadline the deployment fails and, with auto_revert false, the
+    # old nodes keep running. count 1 has no quorum and keeps the check gate.
     update {
       max_parallel = 1
 [[- if gt (int (var "count" .)) 1 ]]
@@ -89,19 +84,14 @@ job [[ template "job_name" . ]] {
 [[- if var "traefik_host" . ]]
     #
     # Traefik: the tags sit on this service, not on <job>-active. Traefik's
-    # Nomad provider (v3.0 as pinned in nomad-traefik, unchanged through
-    # v3.8.3) reads /v1/service/<name> and filters only on traefik.enable and
-    # constraints; pkg/provider/nomad/nomad.go carries a TODO that Nomad
-    # returns no health status. Nomad's api/services.go ServiceRegistration
-    # has no check field either. So Traefik routes to every registered node
-    # whatever the native check says, and tags on <job>-active would not
-    # narrow routing to the active node.
-    # Standbys forward requests to the active node over the cluster port.
-    # Sealed nodes answer 503, so after a restart about 1/N of requests fail
-    # until the node is unsealed; clients should retry. Passthrough means
-    # Traefik never terminates TLS. No server port label is set: the
-    # provider uses the registered api port, and the default TCP service is
-    # named after this Nomad service, so it is unique per install.
+    # Nomad provider (v3.0 to v3.8.3, pkg/provider/nomad/nomad.go) filters only
+    # on traefik.enable and constraints, and Nomad's ServiceRegistration
+    # (api/services.go) has no check status, so Traefik routes to every node
+    # whatever the check says. Standbys forward to the active node over the
+    # cluster port; sealed nodes answer 503, so about 1/N of requests fail
+    # until a restarted node is unsealed. Passthrough: Traefik never
+    # terminates TLS. No server port label: the provider uses the registered
+    # api port and names the TCP service after this Nomad service.
 [[- end ]]
     service {
       name     = "[[ template "job_id" . ]]"
