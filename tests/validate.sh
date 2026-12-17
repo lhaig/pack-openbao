@@ -94,6 +94,20 @@ group_body() {
 has_in_group()   { if group_body "$1" "$2" | grep -Eq -- "$3"; then pass "$1/$2: has /$3/"; else fail "$1/$2: expected /$3/"; fi; }
 lacks_in_group() { if group_body "$1" "$2" | grep -Eq -- "$3"; then fail "$1/$2: unexpected /$3/"; else pass "$1/$2: lacks /$3/"; fi; }
 
+# service_body <name> <service>: text of the service block whose name is exactly <service>.
+# Anchored so "openbao" does not match "openbao-active" or the check name "openbao-api".
+service_body() {
+  awk -v want="name = \"$2\"" '
+    /^ *service \{$/ { buf = $0 "\n"; ind = index($0, "s"); inb = 1; hit = 0; next }
+    inb { buf = buf $0 "\n"
+      l = $0; gsub(/ +/, " ", l); gsub(/^ | $/, "", l)
+      if (l ~ /^name = "[^"]*"$/ && l == want) hit = 1
+      if ($0 ~ /^ *\}$/ && index($0, "}") == ind) { if (hit) printf "%s", buf; inb = 0 } }
+  ' "$(file_of "$1")"
+}
+has_in_service()   { if service_body "$1" "$2" | grep -Eq -- "$3"; then pass "$1/$2: has /$3/"; else fail "$1/$2: expected /$3/"; fi; }
+lacks_in_service() { if service_body "$1" "$2" | grep -Eq -- "$3"; then fail "$1/$2: unexpected /$3/"; else pass "$1/$2: lacks /$3/"; fi; }
+
 # env_bodies <name>: text of every env block in the rendered job.
 env_bodies() {
   awk '/^ *env \{/ { on = 1 } on { print } on && /^ *\}$/ { on = 0 }' "$(file_of "$1")"
@@ -193,6 +207,9 @@ lacks defaults '^ *retry_join \{'
 lacks defaults 'range nomadService'
 lacks defaults 'leader_api_addr'
 lacks defaults 'sealedcode'
+lacks defaults 'traefik\.'
+lacks defaults 'shutdown_delay'
+lacks defaults '^ *tags'
 if awk '/service \{/ && !t { s++ } /task "openbao"/ { t = 1 } END { exit !(s == 2 && t) }' "$(file_of defaults)"; then pass "defaults: both services precede the task"; else fail "defaults: services must sit at group level before the task"; fi
 
 # ---------------------------------------------------------------------------
@@ -405,6 +422,45 @@ lacks transit_tls_off 'tls_cert_file'
 seal_top_level transit_tls_off
 no_secret_in_env transit_tls_off
 
+# traefik: TCP router with TLS passthrough, tags on the <job> service only
+variant traefik --var traefik_host=bao.example.com
+has_in_service traefik openbao '^ *"traefik\.enable=true",$'
+has_in_service traefik openbao '^ *"traefik\.tcp\.routers\.openbao\.rule=HostSNI\(`bao\.example\.com`\)",$'
+has_in_service traefik openbao '^ *"traefik\.tcp\.routers\.openbao\.entrypoints=https",$'
+has_in_service traefik openbao '^ *"traefik\.tcp\.routers\.openbao\.tls\.passthrough=true",$'
+lacks_in_service traefik openbao-active 'traefik\.'
+lacks_in_service traefik openbao-active '^ *tags'
+count_is traefik 'traefik\.enable=true' 1
+lacks traefik 'traefik\.http\.'
+lacks traefik 'loadbalancer'
+has traefik '^ *shutdown_delay += "20s"$'
+count_is traefik '^ *shutdown_delay' 1
+
+variant traefik_entrypoint --var traefik_host=bao.example.com --var traefik_entrypoint=websecure
+has traefik_entrypoint 'routers\.openbao\.entrypoints=websecure"'
+
+variant traefik_renamed --var job_name=vault-prod --var traefik_host=bao.example.com
+has traefik_renamed 'traefik\.tcp\.routers\.vault-prod\.rule=HostSNI'
+has traefik_renamed 'routers\.vault-prod\.tls\.passthrough=true'
+lacks traefik_renamed 'routers\.openbao\.'
+has_in_service traefik_renamed vault-prod 'traefik\.enable=true'
+lacks_in_service traefik_renamed vault-prod-active 'traefik\.'
+
+variant traefik_count3 --var count=3 --var traefik_host=bao.example.com
+has_in_service traefik_count3 openbao 'traefik\.enable=true'
+lacks_in_service traefik_count3 openbao-active 'traefik\.'
+has traefik_count3 'range nomadService "openbao" \}\}'
+
+negative traefik_tls_off 'traefik_host needs TLS' --var traefik_host=bao.example.com --var tls_disable=true
+negative traefik_bad_host_backtick 'traefik_host must be a hostname' --var 'traefik_host=a`b'
+negative traefik_bad_host_quote 'traefik_host must be a hostname' --var 'traefik_host=a"b'
+negative traefik_bad_host_port 'traefik_host must be a hostname' --var traefik_host=a.example:443
+negative traefik_bad_host_wildcard 'traefik_host must be a hostname' --var 'traefik_host=*.example.com'
+negative traefik_bad_host_interp 'traefik_host must be a hostname' --var 'traefik_host=${a}'
+negative traefik_bad_entrypoint 'traefik_entrypoint must match' --var traefik_host=bao.example.com --var 'traefik_entrypoint=a b'
+negative traefik_entrypoint_without_host 'traefik_entrypoint applies only with traefik_host' --var traefik_entrypoint=websecure
+negative traefik_bad_jobname 'job name must match' --var traefik_host=bao.example.com --var job_name=a.b
+
 negative transit_no_addr 'transit_address' --var seal_type=transit --var transit_key_name=k
 negative transit_no_key 'transit_key_name' --var seal_type=transit --var transit_address=https://t.example:8200
 negative transit_http_with_tls 'https://' --var seal_type=transit --var transit_address=http://t.example:8200 --var transit_key_name=k
@@ -469,6 +525,8 @@ if nomad-pack render "$PACK_DIR" --render-output-template --var seal_type=static
 if grep -q 'static_seal_key' "$OUT/o1.log"; then fail "outputs: default mentions static seal"; else pass "outputs: default has no static seal note"; fi
 if nomad-pack render "$PACK_DIR" --render-output-template --var seal_type=transit --var transit_address=https://t.example:8200 --var transit_key_name=k >"$OUT/o4.log" 2>&1 && grep -q 'transit_seal_token' "$OUT/o4.log" && ! grep -q 'transit_seal_ca' "$OUT/o4.log" && ! grep -q '<no value>' "$OUT/o4.log"; then pass "outputs: transit names transit_seal_token"; else fail "outputs: transit seal note"; fi
 if grep -q 'transit_seal' "$OUT/o1.log"; then fail "outputs: default mentions transit"; else pass "outputs: default has no transit note"; fi
+if nomad-pack render "$PACK_DIR" --render-output-template --var traefik_host=bao.example.com >"$OUT/o5.log" 2>&1 && grep -q 'BAO_ADDR=https://bao.example.com' "$OUT/o5.log" && grep -q 'SAN' "$OUT/o5.log" && ! grep -q '<no value>' "$OUT/o5.log"; then pass "outputs: traefik prints address"; else fail "outputs: traefik address"; fi
+if grep -q '^Traefik:' "$OUT/o1.log"; then fail "outputs: default mentions Traefik"; else pass "outputs: default has no Traefik note"; fi
 
 echo
 echo "passed: $PASSES  failed: $FAILS"

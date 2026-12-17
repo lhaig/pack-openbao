@@ -4,6 +4,9 @@ WARNING: TLS is disabled. Unseal keys and tokens travel in plain text; use only 
 [[ else ]]
 TLS: the Nomad Variable [[ template "nomad_var_path" . ]] must hold the keys tls_cert, tls_key and tls_ca.
 [[ end ]]
+[[ if var "traefik_host" . ]]
+Traefik: TCP passthrough on entrypoint [[ var "traefik_entrypoint" . ]]. BAO_ADDR=https://[[ var "traefik_host" . ]] (add the port if that entrypoint is not on 443). The OpenBao certificate must include [[ var "traefik_host" . ]] as a SAN.
+[[ end ]]
 [[ if eq (var "seal_type" .) "static" ]]
 Static seal: the Nomad Variable [[ template "nomad_var_path" . ]] must also hold the key static_seal_key[[ if var "static_seal_previous_key_id" . ]] and static_seal_previous_key[[ end ]], as base64 or hex with no newline.
 [[ end ]]

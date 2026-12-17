@@ -6,6 +6,14 @@ job [[ template "job_name" . ]] {
 
   group "openbao" {
     count = [[ int (var "count" .) ]]
+[[- if var "traefik_host" . ]]
+
+    # Nomad deregisters the group services, then waits this long before it
+    # stops the task. 20s is more than Traefik's default 15s refreshInterval,
+    # so Traefik drops the node before it stops. Group level: the services
+    # are group services, which a task-level delay does not cover.
+    shutdown_delay = "20s"
+[[- end ]]
 
     # Always set. It does nothing at count 1, so a 1 to 3 upgrade changes only
     # count. It is safe with max_parallel 1 because a destructive update stops
@@ -69,10 +77,36 @@ job [[ template "job_name" . ]] {
     # set a CA (Nomad rejects it), so with TLS on this is a TCP check. It
     # passes in every state: sealed, standby and uninitialised.
 [[- end ]]
+[[- if var "traefik_host" . ]]
+    #
+    # Traefik: the tags sit on this service, not on <job>-active. Traefik's
+    # Nomad provider (v3.0 as pinned in nomad-traefik, unchanged through
+    # v3.8.3) reads /v1/service/<name> and filters only on traefik.enable and
+    # constraints; pkg/provider/nomad/nomad.go carries a TODO that Nomad
+    # returns no health status. Nomad's api/services.go ServiceRegistration
+    # has no check field either. So Traefik routes to every registered node
+    # whatever the native check says, and tags on <job>-active would not
+    # narrow routing to the active node.
+    # Standbys forward requests to the active node over the cluster port.
+    # Sealed nodes answer 503, so after a restart about 1/N of requests fail
+    # until the node is unsealed; clients should retry. Passthrough means
+    # Traefik never terminates TLS. No server port label is set: the
+    # provider uses the registered api port, and the default TCP service is
+    # named after this Nomad service, so it is unique per install.
+[[- end ]]
     service {
       name     = "[[ template "job_id" . ]]"
       port     = "api"
       provider = "nomad"
+[[- if var "traefik_host" . ]]
+
+      tags = [
+        "traefik.enable=true",
+        "traefik.tcp.routers.[[ template "job_id" . ]].rule=HostSNI(`[[ var "traefik_host" . ]]`)",
+        "traefik.tcp.routers.[[ template "job_id" . ]].entrypoints=[[ var "traefik_entrypoint" . ]]",
+        "traefik.tcp.routers.[[ template "job_id" . ]].tls.passthrough=true",
+      ]
+[[- end ]]
 
       check {
         name     = "openbao-api"
@@ -92,7 +126,8 @@ job [[ template "job_name" . ]] {
     # (standby 429, sealed 503, uninitialised 501 fail). Ignoring it on update
     # keeps deployments from waiting on it, since a standby never passes, and
     # Nomad refuses to combine that with a check restart policy, so it can
-    # never restart a node.
+    # never restart a node. The check is informational and is not used for
+    # routing.
     # With TLS on the native checker verifies against the Nomad client's
     # system trust store and connects by IP: this check passes only if the
     # clients trust the operator CA (or SSL_CERT_FILE is set for the agent)

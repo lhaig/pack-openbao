@@ -15,6 +15,8 @@ A Nomad Pack that runs OpenBao, a community fork of Vault, as a Nomad job.
 - `volume_source`: volume name for raft data. For `host`, the host volume name, which must exist on every eligible node. For `csi`, the base name; `per_alloc` appends the index. Default `openbao-data`.
 - `volume_type`: `host` (default) or `csi`. See Storage.
 - `tls_servername`: server name nodes check on each other's certificate when joining over the API. Empty (default) verifies by IP, so the certificate needs IP SANs.
+- `traefik_host`: hostname for a Traefik TCP router with TLS passthrough. Empty (default) adds no tags. Must be a plain hostname; refused with `tls_disable`; needs `job_name` to match `[A-Za-z0-9_-]+`; the certificate must carry it as a SAN. See Traefik.
+- `traefik_entrypoint`: Traefik entrypoint for the router. Default `https`, following nomad-traefik; must match `[A-Za-z0-9_-]+`. Setting it without `traefik_host` fails.
 - `seal_type`: `shamir` (default, no seal block, manual unseal), `static` (auto-unseal from a key in the Nomad Variable) or `transit` (auto-unseal through a transit key on another OpenBao or Vault).
 - `static_seal_key_id`: id of the current static seal key. Required and non-empty with `seal_type = static`; letters, digits, `.`, `_` and `-` only. Setting it with another seal type fails.
 - `static_seal_previous_key_id`: id of the previous key, set only during rotation. Must differ from `static_seal_key_id`.
@@ -120,6 +122,18 @@ Every allocation registers two services with the Nomad provider, named from the 
 - `<job>-active`: an HTTP(S) check on `/v1/sys/health` with default response codes, so only the active node passes. It uses `on_update = "ignore"`, so deployments do not wait on it. With TLS on it passes only if the Nomad clients trust the CA that signed the server certificate and the certificate has IP SANs for the client addresses. Otherwise it shows critical on every node, which has no other effect.
 
 Neither check restarts a node.
+
+## Traefik
+
+Set `traefik_host` to register a Traefik TCP router with TLS passthrough: `HostSNI(<host>)` on `traefik_entrypoint`, with `tls.passthrough=true`. Traefik never terminates TLS.
+
+- Clients see OpenBao's own certificate, so it must list `traefik_host` as a SAN. Set `BAO_ADDR=https://<host>` (add the port if the entrypoint is not on 443) and `BAO_CACERT` to the operator CA.
+- The tags are on the `<job>` service, not `<job>-active`. Traefik's Nomad provider filters only on `traefik.enable` and constraints; Nomad's service registrations carry no check status (Traefik v3.0, as pinned in nomad-traefik, through v3.8.3). Tags on `<job>-active` would still route to every node.
+- Routing therefore goes to every node. Standbys forward requests to the active node over the cluster port. A sealed node answers 503, so after a restart about 1 in N requests fail until the node is unsealed. Clients should retry.
+- The router and service names come from `job_name`, which must match `[A-Za-z0-9_-]+` when `traefik_host` is set, so two installs do not collide.
+- `traefik_host` is refused with `tls_disable`: a HostSNI router cannot match plain HTTP.
+- The router matches on SNI. A client that sends none, such as one using an IP address in `BAO_ADDR`, does not match. Share the entrypoint with HTTP routers as usual; Traefik checks TCP routers first.
+- With `traefik_host` the group gets `shutdown_delay = "20s"`, longer than Traefik's default 15s refresh interval, so Traefik drops a node before it stops. Each rolling step takes 20s longer.
 
 ## Clusters and updates
 

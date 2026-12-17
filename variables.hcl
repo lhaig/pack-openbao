@@ -73,6 +73,22 @@ variable "tls_servername" {
 }
 
 // -----------------------------------------------------------------------------
+// Traefik
+// -----------------------------------------------------------------------------
+
+variable "traefik_host" {
+  description = "Hostname for a Traefik TCP router with TLS passthrough (HostSNI). Empty means no Traefik tags. The OpenBao certificate must include it as a SAN."
+  type        = string
+  default     = ""
+}
+
+variable "traefik_entrypoint" {
+  description = "Traefik entrypoint for the TCP router (nomad-traefik names its TLS entrypoint https). Only with traefik_host."
+  type        = string
+  default     = "https"
+}
+
+// -----------------------------------------------------------------------------
 // Seal
 // -----------------------------------------------------------------------------
 
