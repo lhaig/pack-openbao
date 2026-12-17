@@ -1,66 +1,217 @@
 # pack-openbao
 
-A Nomad Pack that runs OpenBao, a community fork of Vault, as a Nomad job.
+A Nomad Pack that runs OpenBao, a community fork of Vault, as a Nomad job with integrated raft storage.
 
-## Variables
+## Overview and requirements
 
-- `job_name`: job name, defaults to the pack name.
-- `region`: Nomad region for the job.
-- `datacenters`: eligible datacenters.
-- `count`: number of OpenBao servers; must be 1, 3 or 5. Default 1.
-- `image`: container image repository.
-- `openbao_version`: pinned image tag.
-- `nomad_var_path`: path of the Nomad Variable holding `tls_cert`, `tls_key` and `tls_ca` (PEM), plus `static_seal_key` (and `static_seal_previous_key` while rotating) with a static seal, or `transit_seal_token` (and `transit_seal_ca` when `transit_tls_ca` is true) with a transit seal; defaults to `nomad/jobs/<job name>`. Not needed when `tls_disable` is true.
-- `tls_disable`: disable TLS on the API listener. For testing only; allowed only with `count` = 1. Default false.
-- `volume_source`: volume name for raft data. For `host`, the host volume name, which must exist on every eligible node. For `csi`, the base name; `per_alloc` appends the index. Default `openbao-data`.
-- `volume_type`: `host` (default) or `csi`. See Storage.
-- `tls_servername`: server name nodes check on each other's certificate when joining over the API. Empty (default) verifies by IP, so the certificate needs IP SANs.
-- `traefik_host`: hostname for a Traefik TCP router with TLS passthrough. Empty (default) adds no tags. Must be a plain hostname; refused with `tls_disable`; needs `job_name` to match `[A-Za-z0-9_-]+`; the certificate must carry it as a SAN. See Traefik.
-- `traefik_entrypoint`: Traefik entrypoint for the router. Default `https`, following nomad-traefik; must match `[A-Za-z0-9_-]+`. Setting it without `traefik_host` fails.
-- `seal_type`: `shamir` (default, no seal block, manual unseal), `static` (auto-unseal from a key in the Nomad Variable) or `transit` (auto-unseal through a transit key on another OpenBao or Vault).
-- `static_seal_key_id`: id of the current static seal key. Required and non-empty with `seal_type = static`; letters, digits, `.`, `_` and `-` only. Setting it with another seal type fails.
-- `static_seal_previous_key_id`: id of the previous key, set only during rotation. Must differ from `static_seal_key_id`.
-- `transit_address`: URL of the transit server, host and optional port, no path. Required with `seal_type = transit`. Must be `https://` because the seal token is sent on every request; `http://` is accepted only with `tls_disable = true`.
-- `transit_mount_path`: mount path of the transit engine; default `transit/`.
-- `transit_key_name`: transit key that wraps the root key. Required with `seal_type = transit`; letters, digits, `.`, `_` and `-` only.
-- `transit_namespace`: namespace of the transit mount. Optional.
-- `transit_tls_server_name`: server name used to verify the transit certificate. Optional.
-- `transit_tls_ca`: when true, the Variable item `transit_seal_ca` is written to `secrets/` and set as `tls_ca_cert`. Default false.
+The pack runs one, three or five OpenBao servers. The README leads with a three-node cluster. The default `count` is 1 so that a first render places on any single node.
 
-All `transit_*` variables are rejected unless `seal_type = transit`. Values are checked at render time against fixed character sets, because they are written into the job's config template.
+Requirements:
 
-## Static seal
+- Nomad and Wander. The pack is tested with Nomad 2.0.2 and Wander 0.2.3. `tests/validate.sh` runs `job validate` with both.
+- Nomad Pack. The pack is tested with nomad-pack 0.4.2.
+- The Docker task driver.
+- A host volume or a CSI volume for raft data on every eligible node. See Storage.
+- A Nomad Variable with the items `tls_cert`, `tls_key` and `tls_ca` (PEM). Not needed with `tls_disable`.
+- Nomad ACLs: the job reads its Variable through workload identity. See Security.
 
-With `seal_type = static` each node renders `seal "static"` with `current_key = "file:///secrets/static-seal-current.key"`. The key comes from the item `static_seal_key` of the Nomad Variable at `nomad_var_path`, written by a template with `error_on_missing_key = true` into `secrets/` (never an environment variable, never `local/`). The seal key templates use `change_mode = "noop"`: the seal config is read only at startup, and a restart on a Variable write would restart every node at once with the old key id and the new key, leaving the cluster sealed.
+Examples are in `examples/`. Each file is a nomad-pack vars file with its prerequisites in the header.
 
-Trust chains to Nomad's Variable encryption (its keyring). Anyone who can read the Variable can unseal OpenBao, so restrict ACLs on that path. Keep a copy of the key outside the cluster: without it the data cannot be unsealed.
+| File | Purpose |
+| --- | --- |
+| `examples/cluster-static.hcl` | Three nodes, static seal. |
+| `examples/cluster-shamir-csi.hcl` | Three nodes, Shamir seal, CSI volumes. |
+| `examples/transit.hcl` | Three nodes, transit seal. |
+| `examples/single-node-test.hcl` | One node without TLS. Testing only. |
+| `examples/traefik.hcl` | Three nodes behind a Traefik TCP router. |
 
-Key format: OpenBao reads the file byte for byte, without trimming, and picks the format by length: 64 characters hex, 44 characters base64, 43 characters unpadded URL-safe base64, or 32 raw bytes. Any other length, including a trailing newline, stops the node starting. The template trims whitespace, so store a text key:
+## Quick start
+
+This procedure deploys three nodes with a static seal and host volumes.
+
+1. Create a host volume named `openbao-data` on every eligible Nomad client.
+2. Issue a server certificate. Its SANs must cover every node IP (the `NOMAD_ADDR_api` value of each allocation) and `traefik_host` when set. Nodes verify each other by IP unless `tls_servername` is set.
+3. Write the Nomad Variable. `nomad var put` replaces every item at the path, so list all items in one command:
+
+```
+nomad var put -force nomad/jobs/openbao \
+  tls_cert=@server.crt \
+  tls_key=@server.key \
+  tls_ca=@ca.crt \
+  static_seal_key="$(openssl rand -base64 32)"
+```
+
+4. Run the pack:
+
+```
+nomad-pack run . -f examples/cluster-static.hcl
+```
+
+The TLS and seal templates block until the Variable exists, so the Variable can also be written after the run. Allocations stay pending until then.
+
+5. Mark each allocation healthy as it comes up. See Deployments and health marking.
+6. Complete the first-deploy steps in First deploy and joining, then initialise the cluster. See Initialise and unseal.
+
+Ramble cannot run this pack yet. `ramble pack run` renders the pack locally before it submits, and the ramble renderer fails with `function "has" not defined`. `ramble pack run --var-file` also accepts JSON only, so the HCL files in `examples/` do not work with it. Use nomad-pack as shown above.
+
+## Initialise and unseal
+
+Run these commands against one node. Set `BAO_ADDR` to `https://<node ip>:8200` and `BAO_CACERT` to the CA file.
+
+Shamir seal (default):
+
+```
+bao operator init
+bao operator unseal    # repeat with 3 of the 5 unseal keys
+```
+
+`bao operator init` prints five unseal keys and an initial root token. Store them outside the cluster. Every node starts sealed and needs `bao operator unseal` after each restart. Unseal the other nodes the same way after they join.
+
+Static seal:
+
+```
+bao operator init
+```
+
+Nodes unseal themselves from the key in the Variable. `bao operator init` returns recovery keys, not unseal keys. Store them outside the cluster.
+
+Transit seal:
+
+```
+bao operator init
+```
+
+Nodes unseal themselves through the transit server. `bao operator init` returns recovery keys. Store them outside the cluster.
+
+After initialisation, check the cluster as described under Checking cluster state.
+
+### Checking cluster state
+
+```
+bao status
+bao operator raft list-peers
+```
+
+`bao status` shows `Sealed false` on a healthy node. `bao operator raft list-peers` shows one entry per node. Node IDs are UUIDs generated by OpenBao. Match peers by address.
+
+## First deploy and joining
+
+On the first deploy all nodes start together. A node that renders its config before its peers register has few or no `retry_join` targets. Such a node stays uninitialised and alone.
+
+Recover a node in one of these ways:
+
+- Restart the allocation. A restart renders the config again with the registered peers. This is safe while the node is uninitialised.
+- Join the node by hand to the first node, using the cluster CA:
+
+```
+bao operator raft join -leader-ca-cert="$(cat ca.crt)" https://<node 0 address>:8200
+```
+
+A joined node under the Shamir seal needs unsealing. See Initialise and unseal.
+
+Autopilot promotes a new node from non-voter to voter after a delay. `list-peers` shows the state.
+
+The config template uses `change_mode = "noop"`, so a changing peer list never restarts or reseals a node. Joins use the node IP unless `tls_servername` is set.
+
+`tests/smoke.sh` exercises this recovery.
+
+## Deployments and health marking
+
+With `count` > 1 the group uses `health_check = "manual"`. Nomad's service checks cannot see seal state under TLS: the check is TCP, because Nomad cannot skip certificate verification or use a CA for service checks on the Nomad provider. A rolling update replaces one node at a time (`max_parallel = 1`, `auto_revert = false`) on distinct hosts.
+
+Per node:
+
+1. Wait for the new allocation to run.
+2. Unseal it with the Shamir seal. With a static or transit seal the node unseals itself.
+3. Check state as described under Checking cluster state.
+4. Mark the allocation healthy.
+
+The Nomad CLI 2.0.2 has no command to mark allocation health. Use the API:
+
+```
+echo '{"HealthyAllocationIDs":["<alloc id>"]}' \
+  | nomad operator api -X PUT /v1/deployment/allocation-health/<deployment id>
+```
+
+The same call with curl:
+
+```
+curl -X PUT -H "X-Nomad-Token: $NOMAD_TOKEN" \
+  -d '{"HealthyAllocationIDs":["<alloc id>"]}' \
+  $NOMAD_ADDR/v1/deployment/allocation-health/<deployment id>
+```
+
+Find the deployment and allocation IDs:
+
+```
+nomad job deployments -latest openbao
+nomad deployment status -monitor <deployment id>
+```
+
+The `healthy_deadline` is 50 minutes per allocation. The `progress_deadline` is 1 hour. If an allocation is not marked within the deadline, the deployment fails and the remaining nodes keep running. Wander uses the same subcommands.
+
+The marking call is documented Nomad API behaviour. No test in this repository exercises it.
+
+With `count` 1 the group uses `health_check = "checks"`, a `min_healthy_time` of 10 seconds and a `healthy_deadline` of 5 minutes.
+
+## Backups
+
+Take a raft snapshot from a node that can reach the active node:
+
+```
+bao operator raft snapshot save openbao-$(date +%Y%m%d).snap
+```
+
+Restore into a running, unsealed cluster:
+
+```
+bao operator raft snapshot restore openbao.snap
+```
+
+The restore checks that the snapshot's keyring matches the cluster. `-force` skips that check. Use `-force` only to restore a snapshot from a different cluster, for example after rebuilding the cluster from scratch.
+
+A snapshot contains the encrypted data. Restoring it needs the same unseal keys or seal key as the cluster that took it. Store snapshots and seal material in different places. Take a snapshot before every upgrade.
+
+## Upgrades
+
+1. Read the OpenBao release notes for the target version.
+2. Take a snapshot. See Backups.
+3. Set `openbao_version` to the new tag and run the pack again.
+4. Nomad replaces one node at a time. For each node, unseal it or check that it unsealed itself, check state as described under Checking cluster state, then mark it healthy. See Deployments and health marking.
+
+The next node is not replaced until the previous one is marked healthy.
+
+## Seals
+
+`seal_type` selects the seal. Values are checked at render time against fixed character sets, because they are written into the job's config template. All `transit_*` variables are rejected unless `seal_type` is `transit`. `static_seal_key_id` and `static_seal_previous_key_id` are rejected unless `seal_type` is `static`.
+
+With a static or transit seal and `count` > 1 the update gate stays manual. A TCP check cannot see a node left sealed by a wrong key, key id, key name or policy. A timer gate would roll that fault onto the next node.
+
+### Shamir
+
+No seal block is rendered. Unseal by hand after each start.
+
+### Static
+
+Each node renders `seal "static"` with `current_key = "file:///secrets/static-seal-current.key"`. The key comes from the item `static_seal_key` of the Variable at `nomad_var_path`. A template with `error_on_missing_key = true` writes it to `secrets/`. It is never an environment variable and never in `local/`.
+
+The seal templates use `change_mode = "noop"`. The seal config is read only at startup. A restart on a Variable write would restart every node at once with the old key id and the new key, and the cluster would stay sealed.
+
+Key format: OpenBao reads the file byte for byte and picks the format by length: 64 characters hex, 44 characters base64, 43 characters unpadded URL-safe base64, or 32 raw bytes. Any other length, including a trailing newline, stops the node. The template trims whitespace, so store a text key:
 
 ```
 openssl rand -base64 32     # or: openssl rand -hex 32
 ```
 
-`nomad var put` replaces every item at the path, so include `tls_cert`, `tls_key` and `tls_ca` when writing the key (or edit with `nomad var get -out json`). With an auto seal `bao operator init` returns recovery keys, not unseal keys.
+Keep a copy of the key outside the cluster. Without it the data cannot be unsealed.
 
-Rotation:
+### Transit
 
-1. Write the new key to `static_seal_key` and the old key to `static_seal_previous_key`.
-2. Straight away, deploy with `static_seal_key_id` set to the new id and `static_seal_previous_key_id` set to the old id. A node that restarts between steps 1 and 2 stays sealed until the deploy lands, so do them back to back.
-3. After the rollout, make sure a node with the new config has been active (`bao operator step-down` if needed): the active node re-encrypts the stored keys with the current key.
-4. In a later deploy, remove `static_seal_previous_key_id` and then the `static_seal_previous_key` item.
+Each node renders `seal "transit"` with `address`, `mount_path`, `key_name` and `token = "file:///secrets/transit-seal.token"`. The token comes from the item `transit_seal_token`, written with `trimSpace` and no trailing newline, with `error_on_missing_key = true`. It is never an environment variable. With `transit_tls_ca` true the item `transit_seal_ca` (PEM) is written to `secrets/transit-seal-ca.crt` and set as `tls_ca_cert`. The CA is added to the system roots and does not replace them. With TLS on, `BAO_CACERT` also reaches the transit client, so the cluster CA is trusted for the transit server as well.
 
-Shamir to static migration is manual; the pack does not automate it. Deploy with `seal_type = static`; each replaced node comes up sealed. Run `bao operator unseal -migrate` with the Shamir keys on each node, standbys first, then step down the active node. See seal migration in the OpenBao documentation: <https://openbao.org/docs/concepts/seal/>.
+Both templates use `change_mode = "noop"`. The token and CA are read once at startup. A restart on a Variable write would restart every node at once.
 
-With `count` > 1 the update gate stays manual with a static seal: nodes unseal themselves, but the TCP check cannot see a node left sealed by a wrong key, key id or key file, and a timer gate would roll that fault onto the next node. Check `bao status` and `bao operator raft list-peers`, then mark the node healthy.
-
-## Transit seal
-
-With `seal_type = transit` each node renders `seal "transit"` with `address`, `mount_path`, `key_name` and `token = "file:///secrets/transit-seal.token"`. OpenBao reads the token from the file without trimming it, so the pack writes the Variable item `transit_seal_token` with `trimSpace` and no trailing newline, with `error_on_missing_key = true`. The token never goes into an environment variable. With `transit_tls_ca = true` the item `transit_seal_ca` (PEM) is written to `secrets/transit-seal-ca.crt` and set as `tls_ca_cert`. The CA is added to the system roots, not substituted for them. With TLS on, `BAO_CACERT` also reaches the transit client, so the cluster CA is trusted for the transit server as well.
-
-Both templates use `change_mode = "noop"`: the token and CA are read once at startup and renewed inside the process. A restart on a Variable write would restart every node at once, and a bad token would take down the whole cluster. To rotate, write the new item, then run `nomad alloc restart` on one node at a time.
-
-Policy for the token, on the transit server (`transit/` and `autounseal` are the defaults to replace with `transit_mount_path` and `transit_key_name`):
+Policy for the token, on the transit server. Replace `transit/` and `autounseal` with `transit_mount_path` and `transit_key_name`:
 
 ```hcl
 path "transit/encrypt/autounseal" {
@@ -78,24 +229,37 @@ Create an orphan, periodic token and keep the `default` policy, which allows `au
 bao token create -orphan -period=24h -policy=autounseal
 ```
 
-The seal wrapper renews the token itself. At startup it calls renew-self once; if that fails (non-periodic token, no renew-self) it logs that renewal is disabled and never retries, and the token then expires silently. All nodes share one token, so any running node keeps it alive. If every node is down for longer than the period the token expires, and you must write a new `transit_seal_token` and restart the nodes.
+The seal wrapper renews the token at startup with one renew-self call. If that call fails, it logs that renewal is disabled and does not retry. The token then expires without a further message. All nodes share one token, so any running node keeps it alive. If every node is down for longer than the period, the token expires. Write a new `transit_seal_token` and restart the nodes.
 
-When the transit server is down:
+When the transit server is unreachable:
 
-- At startup the wrapper makes a test encrypt call. If it fails, `bao server` exits with "Error configuring seal" and Nomad applies the restart policy: a few local restarts, then the allocation fails and is rescheduled. An unreachable address can take minutes to fail because the client retries and has a 60 second timeout.
+- At startup the wrapper makes a test encrypt call. If it fails, `bao server` exits with "Error configuring seal". Nomad applies the restart policy: a few local restarts, then the allocation fails and is rescheduled. An unreachable address can take minutes to fail, because the client retries and has a 60 second timeout.
 - If transit answers at startup but decrypt fails later in startup, the process stays up, sealed, and retries every 5 seconds.
-- A node that is already unsealed stays unsealed when transit goes away.
+- A node that is already unsealed stays unsealed.
 
-Do not run the transit server on the cluster it unseals. A follow-up could tune the `restart` block for this case; the pack does not change it.
+Do not run the transit server on the cluster it unseals.
 
-Shamir to transit migration is manual, as with static: deploy with `seal_type = transit`, then run `bao operator unseal -migrate` with the Shamir keys on each node, standbys first, then step down the active node. Migration between auto seals (static to transit or back) is not supported by the pack: it needs both seal blocks in the config, the old one with `disabled = "true"`. See <https://openbao.org/docs/concepts/seal/>.
+### Rotating a static key
 
-With `count` > 1 the update gate stays manual with a transit seal, for the same reason as with static: a wrong key name or missing policy makes the process exit, and a decrypt failure leaves a node sealed while the TCP check passes. A timer gate would roll the same fault onto the next node.
+1. Write the new key to `static_seal_key` and the old key to `static_seal_previous_key`.
+2. Deploy at once with `static_seal_key_id` set to the new id and `static_seal_previous_key_id` set to the old id. A node that restarts between steps 1 and 2 stays sealed until the deploy lands.
+3. After the rollout, make sure a node with the new config has been active. Run `bao operator step-down` if needed. The active node re-encrypts the stored keys with the current key.
+4. In a later deploy, remove `static_seal_previous_key_id`, then remove the item `static_seal_previous_key`.
+
+### Rotating a transit token
+
+Write the new `transit_seal_token`, then run `nomad alloc restart` on one node at a time.
+
+### Seal migration
+
+Migration from Shamir to static or transit is manual. Deploy with the new `seal_type`. Each replaced node comes up sealed. Run `bao operator unseal -migrate` with the Shamir keys on each node, standbys first. Then step down the active node. See <https://openbao.org/docs/concepts/seal/>.
+
+Migration between auto seals (static to transit or back) is not supported by the pack. It needs both seal blocks in the config, with the old one set to `disabled = "true"`.
 
 ## Storage
 
 - `host` (default): one host volume named `volume_source` on every eligible node, mounted at `/openbao/file`. The data belongs to that host.
-- `csi`: create `count` volumes named `<volume_source>[0]` to `<volume_source>[count-1]` in the job namespace, each with access mode `single-node-writer` and attachment mode `file-system`. The job uses `per_alloc`, so allocation N mounts index N. Example spec for index 0 (`nomad volume create`, adjust `plugin_id` and parameters for your driver; repeat for each index):
+- `csi`: create `count` volumes named `<volume_source>[0]` to `<volume_source>[count-1]` in the job namespace, each with access mode `single-node-writer` and attachment mode `file-system`. The job uses `per_alloc`, so allocation N mounts index N. Example spec for index 0, for `nomad volume create`. Adjust `plugin_id` and parameters for your driver and repeat for each index:
 
 ```
 id        = "openbao-data[0]"
@@ -109,57 +273,121 @@ capability {
 }
 ```
 
-- Node IDs are not set in the config. OpenBao generates one and stores it in the raft directory, so a node keeps its identity with its data. `bao operator raft list-peers` therefore shows UUIDs; identify peers by address.
-- A node removed from the raft cluster keeps its old data. Wipe its volume before that host or volume is reused.
-- The image start script chowns `/openbao/file`. A CSI driver that refuses chown (for example NFS with root_squash) breaks start-up.
-- Do not add canaries to the update block: Nomad rejects them with `per_alloc`.
+Further facts:
 
-## Services
+- Node IDs are not set in the config. OpenBao generates one and stores it in the raft directory, so a node keeps its identity with its data.
+- A node removed from the raft cluster keeps its old data. Wipe its volume before the host or volume is reused.
+- The image start script chowns `/openbao/file`. A CSI driver that refuses chown, for example NFS with root_squash, stops the node starting.
+- `per_alloc` forbids canaries. Do not add canaries to the update block. Nomad rejects them.
+
+## Services and health checks
 
 Every allocation registers two services with the Nomad provider, named from the job name (`openbao` and `openbao-active` by default).
 
-- `<job>`: lists every node, including sealed, standby and uninitialised ones. With TLS on the check is TCP, because Nomad cannot skip certificate verification or use a CA for service checks on the Nomad provider. With `tls_disable` it is an HTTP check on `/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200`. This check is the deployment health gate: it means the listener is up.
-- `<job>-active`: an HTTP(S) check on `/v1/sys/health` with default response codes, so only the active node passes. It uses `on_update = "ignore"`, so deployments do not wait on it. With TLS on it passes only if the Nomad clients trust the CA that signed the server certificate and the certificate has IP SANs for the client addresses. Otherwise it shows critical on every node, which has no other effect.
+- `<job>` lists every node, including sealed, standby and uninitialised ones. With TLS on, the check is TCP. With `tls_disable` it is an HTTP check on `/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200`. This check is the deployment health gate for `count` 1. It means the listener is up.
+- `<job>-active` is an HTTP(S) check on `/v1/sys/health` with default response codes, so only the active node passes. It uses `on_update = "ignore"`, so deployments do not wait on it. With TLS on it passes only if the Nomad clients trust the CA that signed the server certificate and the certificate has IP SANs for the client addresses. Otherwise it shows critical on every node. This has no other effect.
 
 Neither check restarts a node.
 
 ## Traefik
 
-Set `traefik_host` to register a Traefik TCP router with TLS passthrough: `HostSNI(<host>)` on `traefik_entrypoint`, with `tls.passthrough=true`. Traefik never terminates TLS.
+Set `traefik_host` to register a Traefik TCP router with TLS passthrough: `HostSNI(<host>)` on `traefik_entrypoint`, with `tls.passthrough=true`. Traefik does not terminate TLS. `examples/traefik.hcl` shows the variables.
 
-- Clients see OpenBao's own certificate, so it must list `traefik_host` as a SAN. Set `BAO_ADDR=https://<host>` (add the port if the entrypoint is not on 443) and `BAO_CACERT` to the operator CA.
-- The tags are on the `<job>` service, not `<job>-active`. Traefik's Nomad provider filters only on `traefik.enable` and constraints; Nomad's service registrations carry no check status (Traefik v3.0, as pinned in nomad-traefik, through v3.8.3). Tags on `<job>-active` would still route to every node.
-- Routing therefore goes to every node. Standbys forward requests to the active node over the cluster port. A sealed node answers 503, so after a restart about 1 in N requests fail until the node is unsealed. Clients should retry.
-- The router and service names come from `job_name`, which must match `[A-Za-z0-9_-]+` when `traefik_host` is set, so two installs do not collide.
-- `traefik_host` is refused with `tls_disable`: a HostSNI router cannot match plain HTTP.
-- The router matches on SNI. A client that sends none, such as one using an IP address in `BAO_ADDR`, does not match. Share the entrypoint with HTTP routers as usual; Traefik checks TCP routers first.
-- With `traefik_host` the group gets `shutdown_delay = "20s"`, longer than Traefik's default 15s refresh interval, so Traefik drops a node before it stops. Each rolling step takes 20s longer.
+- Clients see the OpenBao certificate, so it must list `traefik_host` as a SAN. Set `BAO_ADDR=https://<host>`, with the port if the entrypoint is not on 443, and `BAO_CACERT` to the operator CA.
+- The tags are on the `<job>` service, not `<job>-active`. Traefik's Nomad provider filters only on `traefik.enable` and constraints. Nomad's service registrations carry no check status (Traefik v3.0, as pinned in nomad-traefik, through v3.8.3). Tags on `<job>-active` would still route to every node.
+- Traefik routes to every node. Standbys forward requests to the active node over the cluster port. A sealed node answers 503, so after a restart about 1 in N requests fail until the node is unsealed. Clients should retry.
+- Router and service names come from `job_name`, which must match `[A-Za-z0-9_-]+` when `traefik_host` is set, so two installs do not collide.
+- `traefik_host` is refused with `tls_disable`, because a HostSNI router cannot match plain HTTP.
+- The router matches on SNI. A client that sends none, such as one using an IP address in `BAO_ADDR`, does not match.
+- With `traefik_host` the group gets `shutdown_delay = "20s"`, longer than Traefik's default 15 second refresh interval, so Traefik drops a node before it stops. Each rolling step takes 20 seconds longer.
 
-## Clusters and updates
+## Using OpenBao as the vault of Nomad or Wander
 
-With `count` 3 or 5 each node renders one `retry_join` block per peer, taken from the `<job>` service, using `/secrets/ca.crt` to verify the peer. The config template uses `change_mode = "noop"`, so peers appearing or disappearing never restart (and reseal) a node. Joins verify by IP unless `tls_servername` is set to a name the certificate carries.
+Nomad and Wander servers can use OpenBao through the `vault` block. This is a configuration sketch for the server config:
 
-On the first deploy the nodes start together, so most nodes render before their peers register and start with few or no join targets. Expect to do this on a first deploy. Restart that allocation (safe, it is uninitialised) or run `bao operator raft join`.
+```hcl
+vault {
+  enabled               = true
+  address               = "https://bao.example.com"
+  ca_file               = "/etc/nomad.d/bao-ca.crt"
+  jwt_auth_backend_path = "jwt-nomad"
 
-Rolling updates replace one node at a time (`max_parallel = 1`, `auto_revert = false`) and need distinct hosts. Nomad's checks cannot see seal state under TLS, so with `count` > 1 the deployment waits for manual health marking. After unsealing a replaced node and confirming it in `bao operator raft list-peers`, mark it healthy:
-
+  default_identity {
+    aud = ["vault.io"]
+  }
+}
 ```
-curl -X PUT -H "X-Nomad-Token: $NOMAD_TOKEN" \
-  -d '{"HealthyAllocationIDs":["<alloc id>"]}' \
-  $NOMAD_ADDR/v1/deployment/allocation-health/<deployment id>
-```
 
-The first deployment needs the same step per node. If nothing is marked within one hour the deployment fails and the remaining nodes keep running.
+This integration is not exercised by any test in this repository. The workload-identity JWT authentication flow is untested against OpenBao. Check the `vault` block documentation of your Nomad or Wander version, and test the flow before relying on it.
+
+## Security
+
+- A static seal puts the unseal key in the Nomad Variable. Anyone who can read the Variable can unseal OpenBao. Restrict ACLs on `nomad_var_path`.
+- Trust chains to Nomad's Variable encryption (its keyring). A transit seal moves that trust to the transit server.
+- With the default `nomad_var_path` (`nomad/jobs/<job name>`) the job reads its Variable through workload identity. A different path needs a Nomad ACL policy that grants the job read access on it.
+- TLS is required for clusters. `tls_disable` is allowed only with `count` 1 and is for testing. Without TLS, unseal keys and tokens travel in plain text.
+- The image start script starts as root, chowns the data directory and drops privileges. A cluster that restricts Docker capabilities must allow `CHOWN`, `SETUID` and `SETGID`.
+- Secrets reach the task through templates in `secrets/`. The pack puts none of them in environment variables.
+
+## Limitations
+
+- Dynamic cluster ports that change on replacement are untested.
+- Migration between auto seals is not supported. See Seal migration.
+- When the transit server is unreachable at start, `bao server` exits and Nomad restarts or reschedules the allocation. See Seals.
+- `ramble pack run` cannot render the pack. See Quick start.
+- The health-marking API call and the Nomad or Wander `vault` block have no test.
+- `nomad var put` replaces every item at the path. Rewriting a Variable needs all items again.
+- With `count` > 1 the update gate is manual. Rolling updates need an operator.
 
 ## Testing
 
-`tests/validate.sh` renders the pack and checks the output; it does not start Docker.
+`tests/validate.sh` renders the pack with each variant and each file in `examples/`, runs `nomad job validate` and `wander job validate` on the result, and checks the README, the changelog and `outputs.tpl`. It does not start Docker. `SKIP_WANDER=1` skips the Wander step.
 
-`tests/smoke.sh` runs a three-node cluster in Docker from the pack's rendered `config.hcl` template: init, unseal, `raft join`, failover and rejoin with the Shamir seal, then auto-unseal after restart with a static seal. It also shows the first-deploy race described under Clusters and updates. It needs `docker`, `nomad-pack`, `openssl` and `jq`, takes a few minutes, and is not part of `validate.sh`.
+`tests/smoke.sh` runs a three-node cluster in Docker from the rendered `config.hcl` template. It covers init, unseal, `raft join`, failover and rejoin with the Shamir seal, then auto-unseal after a restart with a static seal. It also shows the first-deploy race described under First deploy and joining. It needs `docker`, `nomad-pack`, `openssl` and `jq`, takes a few minutes, and is not part of `validate.sh`.
 
 ```
+tests/validate.sh
 tests/smoke.sh
 SMOKE_SUBNET=10.99.5.0/24 tests/smoke.sh   # if the default 172.29.83.0/24 is in use
 ```
 
-It creates a throwaway CA, certificates and keys in a temporary directory and removes its containers, volumes, network and files on exit.
+`tests/smoke.sh` creates a throwaway CA, certificates and keys in a temporary directory. It removes its containers, volumes, network and files on exit.
+
+## Variables reference
+
+Job
+
+- `job_name`: job name. Defaults to the pack name.
+- `region`: Nomad region for the job.
+- `datacenters`: eligible datacenters.
+- `count`: number of OpenBao servers. Must be 1, 3 or 5. Default 1.
+- `image`: container image repository.
+- `openbao_version`: pinned image tag.
+
+TLS and secrets
+
+- `nomad_var_path`: path of the Nomad Variable. It holds `tls_cert`, `tls_key` and `tls_ca` (PEM). It also holds `static_seal_key` (and `static_seal_previous_key` while rotating) with a static seal, or `transit_seal_token` (and `transit_seal_ca` when `transit_tls_ca` is true) with a transit seal. Defaults to `nomad/jobs/<job name>`. Not needed when `tls_disable` is true.
+- `tls_disable`: disable TLS on the API listener. For testing only. Allowed only with `count` 1. Default false.
+- `tls_servername`: server name nodes check on each other's certificate when joining over the API. Empty (default) verifies by IP, so the certificate needs IP SANs.
+
+Storage
+
+- `volume_source`: volume name for raft data. For `host`, the host volume name, which must exist on every eligible node. For `csi`, the base name, to which `per_alloc` appends the index. Default `openbao-data`.
+- `volume_type`: `host` (default) or `csi`. See Storage.
+
+Traefik
+
+- `traefik_host`: hostname for a Traefik TCP router with TLS passthrough. Empty (default) adds no tags. Must be a plain hostname. Refused with `tls_disable`. Needs `job_name` to match `[A-Za-z0-9_-]+`. The certificate must carry it as a SAN. See Traefik.
+- `traefik_entrypoint`: Traefik entrypoint for the router. Default `https`, following nomad-traefik. Must match `[A-Za-z0-9_-]+`. Setting it without `traefik_host` fails.
+
+Seals
+
+- `seal_type`: `shamir` (default, no seal block, manual unseal), `static` (auto-unseal from a key in the Nomad Variable) or `transit` (auto-unseal through a transit key on another OpenBao or Vault).
+- `static_seal_key_id`: id of the current static seal key. Required and non-empty with `seal_type` `static`. Letters, digits, `.`, `_` and `-` only. Setting it with another seal type fails.
+- `static_seal_previous_key_id`: id of the previous key, set only during rotation. Must differ from `static_seal_key_id`.
+- `transit_address`: URL of the transit server, host and optional port, no path. Required with `seal_type` `transit`. Must be `https://`, because the seal token is sent on every request. `http://` is accepted only with `tls_disable` true.
+- `transit_mount_path`: mount path of the transit engine. Default `transit/`.
+- `transit_key_name`: transit key that wraps the root key. Required with `seal_type` `transit`. Letters, digits, `.`, `_` and `-` only.
+- `transit_namespace`: namespace of the transit mount. Optional.
+- `transit_tls_server_name`: server name used to verify the transit certificate. Optional.
+- `transit_tls_ca`: when true, the Variable item `transit_seal_ca` is written to `secrets/` and set as `tls_ca_cert`. Default false.

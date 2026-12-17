@@ -497,6 +497,40 @@ negative tls_off_count3 'tls_disable.*count = 1' --var tls_disable=true --var co
 negative tls_off_count5 'tls_disable.*count = 1' --var tls_disable=true --var count=5
 
 # ---------------------------------------------------------------------------
+# examples: every vars file renders and validates; spot checks per file
+# ---------------------------------------------------------------------------
+shopt -s nullglob
+EXAMPLES=("$PACK_DIR"/examples/*.hcl)
+shopt -u nullglob
+if [ "${#EXAMPLES[@]}" -gt 0 ]; then pass "examples: ${#EXAMPLES[@]} vars files"; else fail "examples: no examples/*.hcl files"; fi
+for f in "${EXAMPLES[@]}"; do
+  variant "ex_$(basename "$f" .hcl)" --var-file "$f"
+done
+for want in cluster-static cluster-shamir-csi transit single-node-test traefik; do
+  if [ -s "$PACK_DIR/examples/$want.hcl" ]; then pass "examples: $want.hcl exists"; else fail "examples: $want.hcl missing"; fi
+done
+ex_has() { [ -s "$(file_of "ex_$1")" ] && has "ex_$1" "$2"; }
+ex_lacks() { [ -s "$(file_of "ex_$1")" ] && lacks "ex_$1" "$2"; }
+for n in cluster-static cluster-shamir-csi transit traefik; do
+  ex_has $n 'count += 3$'
+  ex_has $n '^ *retry_join \{'
+  ex_has $n 'range nomadService "openbao"'
+  ex_has $n '^ *health_check += "manual"'
+done
+ex_has cluster-static '^ *seal "static" \{'
+ex_has cluster-static 'current_key_id +='
+ex_has cluster-shamir-csi '^ *per_alloc += true'
+ex_lacks cluster-shamir-csi '^ *seal "'
+ex_has transit '^ *seal "transit" \{'
+ex_has transit 'tls_ca_cert'
+ex_has traefik 'HostSNI'
+ex_has single-node-test 'tls_disable += true'
+ex_has single-node-test 'count += 1$'
+for n in cluster-static cluster-shamir-csi transit traefik; do
+  ex_lacks $n '^ *tls_disable +='
+done
+
+# ---------------------------------------------------------------------------
 # docs: README lists every variable, supporting files exist, ASCII only
 # ---------------------------------------------------------------------------
 echo "== docs"
@@ -511,12 +545,25 @@ pass "docs: README variable check done"
 if grep -Eq '^## \[?(Unreleased|0\.1\.0)' "$PACK_DIR/CHANGELOG.md" 2>/dev/null; then pass "docs: CHANGELOG has Unreleased or 0.1.0"; else fail "docs: CHANGELOG heading"; fi
 if grep -Eq '^  version += "0\.1\.0"' "$PACK_DIR/metadata.hcl" 2>/dev/null; then pass "docs: metadata version 0.1.0"; else fail "docs: metadata version 0.1.0"; fi
 # (macOS grep has no -P and treats [:print:] as matching high bytes; use a literal ASCII range)
-if LC_ALL=C grep -n $'[^\t -~]' "$PACK_DIR"/templates/* "$PACK_DIR"/variables.hcl "$PACK_DIR"/metadata.hcl "$PACK_DIR"/README.md "$PACK_DIR"/CHANGELOG.md "$PACK_DIR"/outputs.tpl >/dev/null 2>&1; then fail "docs: non-ASCII characters present"; else pass "docs: ASCII only"; fi
-for w in robust seamless leverage powerful 'open source'; do
-  if grep -qiw -- "$w" "$PACK_DIR/README.md" 2>/dev/null; then fail "docs: README uses '$w'"; fi
+if LC_ALL=C grep -n $'[^\t -~]' "$PACK_DIR"/templates/* "$PACK_DIR"/variables.hcl "$PACK_DIR"/metadata.hcl "$PACK_DIR"/README.md "$PACK_DIR"/CHANGELOG.md "$PACK_DIR"/outputs.tpl "$PACK_DIR"/examples/*.hcl >/dev/null 2>&1; then fail "docs: non-ASCII characters present"; else pass "docs: ASCII only"; fi
+for w in robust seamless leverage powerful 'open source' delve unlock empower journey elevate game-changer cutting-edge; do
+  if grep -qiw -- "$w" "$PACK_DIR/README.md" "$PACK_DIR"/examples/*.hcl 2>/dev/null; then fail "docs: README or examples use '$w'"; fi
 done
+# README sections that outputs.tpl cites must exist as headings
+cited=$(sed -n 's/^See README: //p' "$PACK_DIR/outputs.tpl" | tr ',' '\n' | sed 's/^ *//; s/[ .]*$//')
+if [ -z "$cited" ]; then fail "docs: outputs.tpl cites no README sections"; fi
+while IFS= read -r sec; do
+  [ -z "$sec" ] && continue
+  if grep -Fxq "## $sec" "$PACK_DIR/README.md"; then pass "docs: README heading '$sec'"; else fail "docs: README lacks heading '## $sec'"; fi
+done <<< "$cited"
+for sec in "Initialise and unseal" Backups Upgrades "Deployments and health marking" Limitations Security Testing "Variables reference"; do
+  if grep -Fxq "## $sec" "$PACK_DIR/README.md"; then pass "docs: README heading '$sec' present"; else fail "docs: README lacks heading '## $sec'"; fi
+done
+if grep -q 'ramble status\|ramble logs' "$PACK_DIR/README.md" "$PACK_DIR/outputs.tpl"; then fail "docs: refers to nonexistent ramble status/logs"; fi
+if ! grep -Eq '^## 0\.1\.0' "$PACK_DIR/CHANGELOG.md" || grep -q '^## Unreleased' "$PACK_DIR/CHANGELOG.md"; then fail "docs: CHANGELOG must have a 0.1.0 section and no Unreleased section"; fi
+if grep -Eq 'later release|no longer set from' "$PACK_DIR/CHANGELOG.md"; then fail "docs: CHANGELOG keeps superseded history"; fi
 # outputs.tpl renders
-if nomad-pack render "$PACK_DIR" --render-output-template >"$OUT/outputs.log" 2>&1 && ! grep -q '<no value>' "$OUT/outputs.log" && grep -q 'ramble' "$OUT/outputs.log"; then pass "docs: outputs.tpl renders"; else fail "docs: outputs.tpl render"; fi
+if nomad-pack render "$PACK_DIR" --render-output-template >"$OUT/outputs.log" 2>&1 && ! grep -q '<no value>' "$OUT/outputs.log" && grep -q 'nomad job status' "$OUT/outputs.log"; then pass "docs: outputs.tpl renders"; else fail "docs: outputs.tpl render"; fi
 
 # outputs.tpl: warning only when TLS is disabled
 if nomad-pack render "$PACK_DIR" --render-output-template >"$OUT/o1.log" 2>&1 && ! grep -q 'WARNING' "$OUT/o1.log" && grep -q 'tls_cert' "$OUT/o1.log"; then pass "outputs: default names tls_cert, no warning"; else fail "outputs: default"; fi
