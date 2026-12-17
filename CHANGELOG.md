@@ -18,6 +18,7 @@ Clustering and updates
 - With `count` 3 or 5 each node renders `retry_join` blocks from the `<job>` service, verified with the cluster CA. `tls_servername` sets the name checked on peer certificates.
 - The config template uses `change_mode = "noop"`, so peer changes do not restart or reseal a node.
 - Nodes run on distinct hosts. Rolling updates replace one node at a time with `auto_revert = false`.
+- The cluster port is static 8201 at every `count`. Raft keeps each peer's stored address, so a replacement must return at the same host and port.
 - With `count` > 1 deployments wait for manual health marking (`healthy_deadline` 50m per allocation, `progress_deadline` 1h).
 
 Seals

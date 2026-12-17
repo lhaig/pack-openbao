@@ -59,15 +59,14 @@ job [[ template "job_name" . ]] {
       port "api" {
         to = 8200
       }
-      # With count > 1 the cluster port is static. Raft keeps the address
+      # The cluster port is static at every count. Raft keeps the address
       # stored in its configuration and OpenBao sets no address provider, so
       # a replacement on a new dynamic port would be unreachable for the
       # leader and a rolling upgrade could lose quorum (see tests/smoke.sh).
+      # Static at count 1 too, so scaling from 1 to 3 keeps node 0's address.
       # distinct_hosts keeps this conflict-free between nodes of one job.
       port "cluster" {
-[[- if gt (int (var "count" .)) 1 ]]
         static = 8201
-[[- end ]]
         to     = 8201
       }
     }
