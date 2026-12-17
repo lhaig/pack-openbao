@@ -7,6 +7,45 @@ job [[ template "job_name" . ]] {
   group "openbao" {
     count = [[ int (var "count" .) ]]
 
+    # Always set. It does nothing at count 1, so a 1 to 3 upgrade changes only
+    # count. It is safe with max_parallel 1 because a destructive update stops
+    # the old alloc before it places the new one.
+    constraint {
+      operator = "distinct_hosts"
+      value    = "true"
+    }
+
+    # Rolling updates and quorum. Native checks cannot see seal state under
+    # TLS, and a sealed Shamir node does not take part in raft, so a gate based
+    # on "listener up" or on a timer could replace node N+1 while node N is
+    # still sealed and lose quorum.
+    # count > 1: health_check = "manual". Nomad replaces one node and waits.
+    # The operator unseals it, confirms it is back in
+    # `bao operator raft list-peers`, then marks it healthy with
+    # PUT /v1/deployment/allocation-health/<deployment id>
+    # {"HealthyAllocationIDs":["<alloc id>"]}. If nobody does before
+    # progress_deadline the deployment fails; with auto_revert false that only
+    # stops the rollout and leaves the remaining old nodes running.
+    # Limits: every deployment of a multi-node job needs one manual step per
+    # node, including the first (all nodes are placed at once; mark each after
+    # init and unseal, or the deployment fails after 1h with no harm done).
+    # Count 1 has no quorum to protect and keeps the check gate. Auto-unseal
+    # seals could use "checks" with min_healthy_time instead.
+    update {
+      max_parallel = 1
+[[- if gt (int (var "count" .)) 1 ]]
+      health_check      = "manual"
+      healthy_deadline  = "50m"
+      progress_deadline = "1h"
+[[- else ]]
+      health_check      = "checks"
+      min_healthy_time  = "10s"
+      healthy_deadline  = "5m"
+      progress_deadline = "10m"
+[[- end ]]
+      auto_revert = false
+    }
+
     network {
       port "api" {
         to = 8200
@@ -105,6 +144,22 @@ job [[ template "job_name" . ]] {
       }
 
       # Shamir seal: no seal block is rendered.
+      # change_mode is noop on purpose. With count > 1 this template reads
+      # nomadService, so a peer appearing or disappearing re-renders it, and
+      # the default "restart" would restart every node and reseal it. OpenBao
+      # reads retry_join only at startup, and only for a node with an empty
+      # raft directory; a node with raft data uses its stored peers. SIGHUP
+      # does not reload storage config. With noop the file on disk still
+      # updates, so a later restart sees the current peers.
+      # nomadService returns an empty list when no peer is registered, so the
+      # first render does not block. On the first deploy the nodes start
+      # together, so most nodes render before their peers register and have
+      # no join targets: restart such an alloc (safe, it is uninitialised) or run
+      # `bao operator raft join`.
+      # retry_join uses the <job> service (every node, sealed or not), never
+      # <job>-active, and skips this alloc. leader_tls_servername is set only
+      # when tls_servername is; otherwise joins verify by IP, so the
+      # certificate needs IP SANs.
       template {
         data        = <<-EOT
           ui = true
@@ -126,9 +181,21 @@ job [[ template "job_name" . ]] {
           storage "raft" {
             path    = "/openbao/file/raft"
             node_id = "openbao-{{ env "NOMAD_ALLOC_INDEX" }}"
+[[- if gt (int (var "count" .)) 1 ]]
+{{- range nomadService "[[ template "job_id" . ]]" }}{{- if ne .AllocID (env "NOMAD_ALLOC_ID") }}
+            retry_join {
+              leader_api_addr     = "https://{{ .Address }}:{{ .Port }}"
+              leader_ca_cert_file = "/secrets/ca.crt"
+[[- if var "tls_servername" . ]]
+              leader_tls_servername = [[ var "tls_servername" . | quote ]]
+[[- end ]]
+            }
+{{- end }}{{- end }}
+[[- end ]]
           }
         EOT
         destination = "local/config.hcl"
+        change_mode = "noop"
       }
 [[ if not (var "tls_disable" .) ]]
       # TLS material comes from the Nomad Variable, one file per key. SIGHUP

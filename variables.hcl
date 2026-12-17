@@ -59,3 +59,9 @@ variable "volume_source" {
   type        = string
   default     = "openbao-data"
 }
+
+variable "tls_servername" {
+  description = "Server name nodes check on each other's certificate when joining over the API. Empty means connect and verify by IP, so the certificate needs IP SANs (the -active check already needs them)."
+  type        = string
+  default     = ""
+}

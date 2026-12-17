@@ -116,7 +116,7 @@ has defaults 'destination += "/openbao/file"'
 has defaults 'storage "raft"'
 has defaults 'path += "/openbao/file/raft"'
 has defaults 'node_id += "openbao-\{\{ env "NOMAD_ALLOC_INDEX" \}\}"'
-lacks defaults 'NOMAD_ALLOC_ID'
+lacks defaults 'node_id.*NOMAD_ALLOC_ID'
 has defaults 'api_addr += "https://\{\{ env "NOMAD_ADDR_api" \}\}"'
 has defaults 'cluster_addr += "https://\{\{ env "NOMAD_ADDR_cluster" \}\}"'
 has defaults 'port "cluster"'
@@ -154,7 +154,16 @@ lacks defaults 'check_restart'
 lacks defaults 'tls_skip_verify'
 lacks defaults 'perfstandby'
 lacks defaults 'standbycode'
-lacks defaults 'health_check'
+has defaults 'health_check += "checks"'
+lacks defaults '^ *health_check += "manual"'
+has defaults 'operator += "distinct_hosts"'
+has defaults 'value += "true"'
+has defaults 'max_parallel += 1'
+has defaults 'auto_revert += false'
+count_is defaults 'change_mode += "noop"' 1
+lacks defaults '^ *retry_join \{'
+lacks defaults 'range nomadService'
+lacks defaults 'leader_api_addr'
 lacks defaults 'sealedcode'
 if awk '/service \{/ && !t { s++ } /task "openbao"/ { t = 1 } END { exit !(s == 2 && t) }' "$(file_of defaults)"; then pass "defaults: both services precede the task"; else fail "defaults: services must sit at group level before the task"; fi
 
@@ -188,14 +197,45 @@ count_is tls_off 'protocol += "http"$' 2
 lacks tls_off 'protocol += "https"'
 lacks tls_off 'type += "tcp"'
 lacks tls_off 'check_restart'
+has tls_off 'operator += "distinct_hosts"'
+has tls_off 'max_parallel += 1'
+has tls_off 'auto_revert += false'
+has tls_off 'health_check += "checks"'
+count_is tls_off 'change_mode += "noop"' 1
+lacks tls_off '^ *retry_join \{'
+lacks tls_off 'range nomadService'
+lacks tls_off 'leader_api_addr'
 
-# count 3 and 5 render independent nodes until retry_join arrives
-variant count3 --var count=3
-has count3 'count += 3$'
-count_is count3 'name += "openbao-active"$' 2
-variant count5 --var count=5
-has count5 'count += 5$'
-count_is count5 'name += "openbao-active"$' 2
+# count 3 and 5: retry_join from nomadService, distinct hosts, manual health gate
+for n in 3 5; do
+  variant count$n --var count=$n
+  has count$n "count += $n\$"
+  count_is count$n 'name += "openbao-active"$' 2
+  lacks count$n 'node_id.*NOMAD_ALLOC_ID'
+  has count$n '^ *retry_join \{'
+  has count$n 'nomadService "openbao"'
+  lacks count$n 'nomadService "openbao-active"'
+  has count$n 'leader_api_addr += "https://\{\{ \.Address \}\}:\{\{ \.Port \}\}"'
+  has count$n 'leader_ca_cert_file += "/secrets/ca\.crt"'
+  has count$n 'ne \.AllocID'
+  lacks count$n '^ *leader_tls_servername +='
+  has count$n 'operator += "distinct_hosts"'
+  has count$n '^ *health_check += "manual"'
+  has count$n 'progress_deadline += "1h"'
+  has count$n 'max_parallel += 1'
+  has count$n 'auto_revert += false'
+  count_is count$n 'change_mode += "noop"' 1
+  count_is count$n 'change_signal += "SIGHUP"' 3
+  # retry_join must sit inside storage "raft", before the end of the template
+  if awk '/storage "raft"/ && !e { s = 1 } s && !e && /^ *retry_join \{/ { r = 1 } s && /^ *EOT$/ { e = 1 } e && /^ *retry_join \{/ { bad = 1 } END { exit !(s && r && e && !bad) }' "$(file_of count$n)"; then pass "count$n: retry_join inside raft config"; else fail "count$n: retry_join placement"; fi
+done
+
+variant job_renamed3 --var job_name=vault-prod --var count=3
+has job_renamed3 'nomadService "vault-prod"'
+lacks job_renamed3 'nomadService "openbao'
+
+variant servername --var count=3 --var tls_servername=bao.example.internal
+has servername 'leader_tls_servername += "bao\.example\.internal"'
 
 negative count_2 'count must be 1, 3 or 5' --var count=2
 negative count_4 'count must be 1, 3 or 5' --var count=4
