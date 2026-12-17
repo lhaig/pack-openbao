@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Render each pack variant, validate it with `nomad job validate` and
+# `wander job validate`, and assert on the rendered text. Exits non-zero if any
+# check fails.
+#
+# Add a variant:   variant <name> [--var k=v ...]      (render + validate)
+# Add a negative:  negative <name> <msg-regex> [--var k=v ...]  (must fail to render)
+# Then assert with: has <name> <regex>, lacks <name> <regex>,
+#                   has_in_group / lacks_in_group <name> <group> <regex>
+set -u
+
+PACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT="$(mktemp -d)"
+trap 'rm -rf "$OUT"' EXIT
+export NOMAD_ADDR=http://127.0.0.1:1
+export PATH="$PATH:$HOME/go/bin"  # wander is typically installed here
+
+FAILS=0
+PASSES=0
+
+pass() { PASSES=$((PASSES + 1)); echo "  ok   $1"; }
+fail() { FAILS=$((FAILS + 1)); echo "  FAIL $1"; }
+
+# rendered file for a variant (nomad-pack names the dir after pack.name)
+file_of() { echo "$OUT/$1/openbao/openbao.nomad"; }
+
+# variant <name> [nomad-pack args...]: render then validate.
+variant() {
+  local name="$1"; shift
+  echo "== variant: $name"
+  mkdir -p "$OUT/$name"
+  if ! nomad-pack render "$PACK_DIR" --to-dir "$OUT/$name" --auto-approve "$@" >"$OUT/$name/render.log" 2>&1; then
+    fail "$name: render"; sed 's/^/       /' "$OUT/$name/render.log" | tail -15; return 1
+  fi
+  if [ ! -s "$(file_of "$name")" ]; then
+    fail "$name: rendered file missing"; ls -R "$OUT/$name" | sed 's/^/       /'; return 1
+  fi
+  pass "$name: render"
+  # nomad-pack formats its output, so this only catches what the formatter cannot normalise.
+  if nomad fmt -check "$(file_of "$name")" >"$OUT/$name/fmt.log" 2>&1; then
+    pass "$name: nomad fmt -check"
+  else
+    fail "$name: nomad fmt -check"; sed 's/^/       /' "$OUT/$name/fmt.log" | tail -15
+  fi
+  # Both Nomad and Wander (MPL fork) must accept every rendered job.
+  local bin
+  for bin in nomad wander; do
+    # SKIP_WANDER=1 is an explicit local opt-out while wander is unavailable
+    if [ "$bin" = wander ] && [ "${SKIP_WANDER:-}" = 1 ]; then continue; fi
+    if "$bin" job validate "$(file_of "$name")" >"$OUT/$name/validate-$bin.log" 2>&1; then
+      pass "$name: $bin job validate"
+    else
+      fail "$name: $bin job validate"; sed 's/^/       /' "$OUT/$name/validate-$bin.log" | tail -15
+    fi
+  done
+  # applies to every variant
+  lacks "$name" '<no value>'
+  lacks "$name" ':latest'
+  lacks "$name" '<nil>'
+}
+
+# negative <name> <msg-regex> [args...]: rendering must fail and mention msg-regex.
+negative() {
+  local name="$1" msg="$2"; shift 2
+  echo "== negative: $name"
+  mkdir -p "$OUT/$name"
+  if nomad-pack render "$PACK_DIR" --to-dir "$OUT/$name" --auto-approve "$@" >"$OUT/$name/render.log" 2>&1; then
+    fail "$name: rendered but should have failed"
+  elif grep -Eq -- "$msg" "$OUT/$name/render.log"; then
+    pass "$name: failed to render with expected message"
+  else
+    fail "$name: failed, but message did not match /$msg/"; tail -5 "$OUT/$name/render.log" | sed 's/^/       /'
+  fi
+}
+
+has()   { if grep -Eq -- "$2" "$(file_of "$1")" 2>/dev/null; then pass "$1: has /$2/"; else fail "$1: expected /$2/"; fi; }
+lacks() { if grep -Eq -- "$2" "$(file_of "$1")" 2>/dev/null; then fail "$1: unexpected /$2/"; else pass "$1: lacks /$2/"; fi; }
+
+# group_body <name> <group>: text of one top-level group block (2-space indented).
+group_body() {
+  awk -v g="  group \"$2\" {" '
+    $0 == g { on = 1 }
+    on { print }
+    on && $0 == "  }" { exit }
+  ' "$(file_of "$1")"
+}
+has_in_group()   { if group_body "$1" "$2" | grep -Eq -- "$3"; then pass "$1/$2: has /$3/"; else fail "$1/$2: expected /$3/"; fi; }
+lacks_in_group() { if group_body "$1" "$2" | grep -Eq -- "$3"; then fail "$1/$2: unexpected /$3/"; else pass "$1/$2: lacks /$3/"; fi; }
+
+# ---------------------------------------------------------------------------
+# defaults: one group, one task, pinned image, server mode (never -dev)
+# ---------------------------------------------------------------------------
+variant defaults
+has defaults 'job "openbao"'
+has defaults 'group "openbao"'
+has defaults 'task "openbao"'
+has defaults 'driver += "docker"'
+has defaults 'image += "openbao/openbao:2\.7\.3"'
+has defaults 'args += \["server", "-config=/local/config\.hcl"\]'
+lacks defaults '-dev'
+lacks defaults 'entrypoint'
+has defaults 'datacenters += \["\*"\]'
+
+# ---------------------------------------------------------------------------
+# job_renamed: the job_name helper
+# ---------------------------------------------------------------------------
+variant job_renamed --var job_name=vault-prod
+has job_renamed 'job "vault-prod"'
+
+# ---------------------------------------------------------------------------
+# docs: README lists every variable, supporting files exist, ASCII only
+# ---------------------------------------------------------------------------
+echo "== docs"
+for f in README.md CHANGELOG.md outputs.tpl LICENSE metadata.hcl; do
+  if [ -s "$PACK_DIR/$f" ]; then pass "docs: $f exists"; else fail "docs: $f missing"; fi
+done
+if [ -d "$PACK_DIR/examples" ]; then pass "docs: examples/ exists"; else fail "docs: examples/ missing"; fi
+for v in $(sed -n 's/^variable "\([a-z0-9_]*\)".*/\1/p' "$PACK_DIR/variables.hcl" 2>/dev/null); do
+  if grep -Fq "\`$v\`" "$PACK_DIR/README.md" 2>/dev/null; then :; else fail "docs: README does not list variable $v"; fi
+done
+pass "docs: README variable check done"
+if grep -Eq '^## \[?(Unreleased|0\.1\.0)' "$PACK_DIR/CHANGELOG.md" 2>/dev/null; then pass "docs: CHANGELOG has Unreleased or 0.1.0"; else fail "docs: CHANGELOG heading"; fi
+if grep -Eq '^  version += "0\.1\.0"' "$PACK_DIR/metadata.hcl" 2>/dev/null; then pass "docs: metadata version 0.1.0"; else fail "docs: metadata version 0.1.0"; fi
+# (macOS grep has no -P and treats [:print:] as matching high bytes; use a literal ASCII range)
+if LC_ALL=C grep -n $'[^\t -~]' "$PACK_DIR"/templates/* "$PACK_DIR"/variables.hcl "$PACK_DIR"/metadata.hcl "$PACK_DIR"/README.md "$PACK_DIR"/CHANGELOG.md "$PACK_DIR"/outputs.tpl >/dev/null 2>&1; then fail "docs: non-ASCII characters present"; else pass "docs: ASCII only"; fi
+for w in robust seamless leverage powerful 'open source'; do
+  if grep -qiw -- "$w" "$PACK_DIR/README.md" 2>/dev/null; then fail "docs: README uses '$w'"; fi
+done
+# outputs.tpl renders
+if nomad-pack render "$PACK_DIR" --render-output-template >"$OUT/outputs.log" 2>&1 && ! grep -q '<no value>' "$OUT/outputs.log" && grep -q 'ramble' "$OUT/outputs.log"; then pass "docs: outputs.tpl renders"; else fail "docs: outputs.tpl render"; fi
+
+echo
+echo "passed: $PASSES  failed: $FAILS"
+[ "$FAILS" -eq 0 ]
