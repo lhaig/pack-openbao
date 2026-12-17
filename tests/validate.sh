@@ -94,6 +94,27 @@ group_body() {
 has_in_group()   { if group_body "$1" "$2" | grep -Eq -- "$3"; then pass "$1/$2: has /$3/"; else fail "$1/$2: expected /$3/"; fi; }
 lacks_in_group() { if group_body "$1" "$2" | grep -Eq -- "$3"; then fail "$1/$2: unexpected /$3/"; else pass "$1/$2: lacks /$3/"; fi; }
 
+# env_bodies <name>: text of every env block in the rendered job.
+env_bodies() {
+  awk '/^ *env \{/ { on = 1 } on { print } on && /^ *\}$/ { on = 0 }' "$(file_of "$1")"
+}
+# no_secret_in_env <name>: no env entry may read the Nomad Variable.
+no_secret_in_env() {
+  if env_bodies "$1" | grep -q nomadVar; then fail "$1: nomadVar in env"; else pass "$1: no nomadVar in env"; fi
+}
+
+# join_in_raft <name>: every retry_join sits inside the storage "raft" block.
+# Template actions ({{ }}) are stripped before braces are counted.
+join_in_raft() {
+  if awk '
+    { line = $0; gsub(/\{\{[^}]*\}\}/, "", line) }
+    /^ *storage "raft" \{/ { depth = 0; inraft = 1 }
+    /^ *retry_join \{/ { if (inraft) inside++; else outside++ }
+    inraft { depth += gsub(/\{/, "{", line) - gsub(/\}/, "}", line); if (depth <= 0) inraft = 0 }
+    END { exit !(inside > 0 && outside == 0) }
+  ' "$(file_of "$1")"; then pass "$1: retry_join inside raft block"; else fail "$1: retry_join outside raft block"; fi
+}
+
 # ---------------------------------------------------------------------------
 # defaults: one group, one task, pinned image, server mode (never -dev)
 # ---------------------------------------------------------------------------
@@ -143,6 +164,7 @@ lacks defaults 'disable_mlock'
 lacks defaults 'tls_disable'
 lacks defaults 'tls_client_ca_file'
 lacks defaults 'env += true'
+no_secret_in_env defaults
 
 # health checks: services are group-level, registered on every alloc
 has defaults 'name += "openbao"$'
@@ -249,7 +271,8 @@ for n in 3 5; do
   count_is count$n 'change_mode += "noop"' 1
   count_is count$n 'change_signal += "SIGHUP"' 3
   # retry_join must sit inside storage "raft", before the end of the template
-  if awk '/storage "raft"/ && !e { s = 1 } s && !e && /^ *retry_join \{/ { r = 1 } s && /^ *EOT$/ { e = 1 } e && /^ *retry_join \{/ { bad = 1 } END { exit !(s && r && e && !bad) }' "$(file_of count$n)"; then pass "count$n: retry_join inside raft config"; else fail "count$n: retry_join placement"; fi
+  join_in_raft count$n
+  no_secret_in_env count$n
 done
 
 variant job_renamed3 --var job_name=vault-prod --var count=3
