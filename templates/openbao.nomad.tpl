@@ -16,6 +16,66 @@ job [[ template "job_name" . ]] {
       }
     }
 
+    # Services are group-level so every alloc registers them, sealed or not.
+    # Names derive from job_id so two installs in one namespace do not collide;
+    # retry_join and Traefik routing must build the same names.
+    #
+    # <job>: lists every node. The check is the deployment health gate and
+    # means "the listener is up". Nothing restarts on this check: restarting a
+    # sealed Shamir node would not help and a restart loses the unsealed state.
+[[- if var "tls_disable" . ]]
+    # With tls_disable the health endpoint is checked directly: standby,
+    # sealed and uninitialised nodes all answer 200.
+[[- else ]]
+    # Checks on the nomad provider cannot skip certificate verification or
+    # set a CA (Nomad rejects it), so with TLS on this is a TCP check. It
+    # passes in every state: sealed, standby and uninitialised.
+[[- end ]]
+    service {
+      name     = "[[ template "job_id" . ]]"
+      port     = "api"
+      provider = "nomad"
+
+      check {
+        name     = "openbao-api"
+[[- if var "tls_disable" . ]]
+        type     = "http"
+        protocol = "[[ template "api_scheme" . ]]"
+        path     = "/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200"
+[[- else ]]
+        type     = "tcp"
+[[- end ]]
+        interval = "10s"
+        timeout  = "2s"
+      }
+    }
+
+    # <job>-active: default response codes, so only the active node passes
+    # (standby 429, sealed 503, uninitialised 501 fail). Ignoring it on update
+    # keeps deployments from waiting on it, since a standby never passes, and
+    # Nomad refuses to combine that with a check restart policy, so it can
+    # never restart a node.
+    # With TLS on the native checker verifies against the Nomad client's
+    # system trust store and connects by IP: this check passes only if the
+    # clients trust the operator CA (or SSL_CERT_FILE is set for the agent)
+    # and the server certificate has IP SANs. Otherwise it is critical on
+    # every node, which is harmless.
+    service {
+      name     = "[[ template "job_id" . ]]-active"
+      port     = "api"
+      provider = "nomad"
+
+      check {
+        name      = "openbao-active"
+        type      = "http"
+        protocol  = "[[ template "api_scheme" . ]]"
+        path      = "/v1/sys/health"
+        interval  = "5s"
+        timeout   = "2s"
+        on_update = "ignore"
+      }
+    }
+
     volume "openbao-data" {
       type      = "host"
       source    = "[[ var "volume_source" . ]]"
@@ -49,7 +109,7 @@ job [[ template "job_name" . ]] {
         data        = <<-EOT
           ui = true
 
-          api_addr     = "[[ if var "tls_disable" . ]]http[[ else ]]https[[ end ]]://{{ env "NOMAD_ADDR_api" }}"
+          api_addr     = "[[ template "api_scheme" . ]]://{{ env "NOMAD_ADDR_api" }}"
           cluster_addr = "https://{{ env "NOMAD_ADDR_cluster" }}"
 
           listener "tcp" {

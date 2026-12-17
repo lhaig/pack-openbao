@@ -141,12 +141,31 @@ lacks defaults 'tls_disable'
 lacks defaults 'tls_client_ca_file'
 lacks defaults 'env += true'
 
+# health checks: services are group-level, registered on every alloc
+has defaults 'name += "openbao"$'
+count_is defaults 'name += "openbao-active"$' 2
+count_is defaults 'provider += "nomad"' 2
+count_is defaults 'port += "api"' 2
+has defaults 'type += "tcp"'
+has defaults 'protocol += "https"$'
+has defaults 'path += "/v1/sys/health"$'
+count_is defaults 'on_update += "ignore"' 1
+lacks defaults 'check_restart'
+lacks defaults 'tls_skip_verify'
+lacks defaults 'perfstandby'
+lacks defaults 'standbycode'
+lacks defaults 'health_check'
+lacks defaults 'sealedcode'
+if awk '/service \{/ && !t { s++ } /task "openbao"/ { t = 1 } END { exit !(s == 2 && t) }' "$(file_of defaults)"; then pass "defaults: both services precede the task"; else fail "defaults: services must sit at group level before the task"; fi
+
 # ---------------------------------------------------------------------------
 # variants: job name, Variable path, volume, TLS off, cluster sizes
 # ---------------------------------------------------------------------------
 variant job_renamed --var job_name=vault-prod
 has job_renamed 'job "vault-prod"'
 has job_renamed 'nomadVar "nomad/jobs/vault-prod"'
+has job_renamed 'name += "vault-prod"$'
+has job_renamed 'name += "vault-prod-active"$'
 
 variant var_path --var nomad_var_path=secret/openbao
 has var_path 'nomadVar "secret/openbao"'
@@ -164,12 +183,19 @@ lacks tls_off 'tls_cert_file'
 lacks tls_off 'error_on_missing_key'
 lacks tls_off 'BAO_CACERT'
 lacks tls_off 'secrets/'
+has tls_off 'path += "/v1/sys/health\?standbyok=true&sealedcode=200&uninitcode=200"'
+count_is tls_off 'protocol += "http"$' 2
+lacks tls_off 'protocol += "https"'
+lacks tls_off 'type += "tcp"'
+lacks tls_off 'check_restart'
 
 # count 3 and 5 render independent nodes until retry_join arrives
 variant count3 --var count=3
 has count3 'count += 3$'
+count_is count3 'name += "openbao-active"$' 2
 variant count5 --var count=5
 has count5 'count += 5$'
+count_is count5 'name += "openbao-active"$' 2
 
 negative count_2 'count must be 1, 3 or 5' --var count=2
 negative count_4 'count must be 1, 3 or 5' --var count=4

@@ -34,6 +34,19 @@ Unquoted job name, used to build names that every group must agree on.
 
 [[- /*
 
+## `api_scheme` helper
+
+http when tls_disable is set, https otherwise. Used for api_addr and the
+check protocol so the switch lives in one place.
+
+*/ -]]
+
+[[- define "api_scheme" -]]
+[[ if var "tls_disable" . ]]http[[ else ]]https[[ end ]]
+[[- end -]]
+
+[[- /*
+
 ## `region` helper
 
 Conditionally renders the region if set.
