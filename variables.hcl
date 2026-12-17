@@ -43,7 +43,7 @@ variable "openbao_version" {
 }
 
 variable "nomad_var_path" {
-  description = "Path of the Nomad Variable that holds the secrets. Defaults to nomad/jobs/<job name>. Required keys: tls_cert, tls_key and tls_ca (PEM), unless tls_disable is true."
+  description = "Path of the Nomad Variable that holds the secrets. Defaults to nomad/jobs/<job name>. Keys: tls_cert, tls_key and tls_ca (PEM), unless tls_disable is true; static_seal_key, and static_seal_previous_key while static_seal_previous_key_id is set (base64 or hex, no newline)."
   type        = string
   default     = ""
 }
@@ -68,6 +68,28 @@ variable "volume_type" {
 
 variable "tls_servername" {
   description = "Server name nodes check on each other's certificate when joining over the API. Empty means connect and verify by IP, so the certificate needs IP SANs (the -active check already needs them)."
+  type        = string
+  default     = ""
+}
+
+// -----------------------------------------------------------------------------
+// Seal
+// -----------------------------------------------------------------------------
+
+variable "seal_type" {
+  description = "shamir (default, manual unseal, no seal block), static (auto-unseal from a key held in the Nomad Variable) or transit (not yet supported)."
+  type        = string
+  default     = "shamir"
+}
+
+variable "static_seal_key_id" {
+  description = "Id of the current static seal key. Required when seal_type is static; letters, digits, dot, underscore and hyphen only."
+  type        = string
+  default     = ""
+}
+
+variable "static_seal_previous_key_id" {
+  description = "Id of the previous static seal key, set only while rotating. Needs the Nomad Variable item static_seal_previous_key. Must differ from static_seal_key_id."
   type        = string
   default     = ""
 }

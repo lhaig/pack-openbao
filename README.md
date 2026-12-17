@@ -10,11 +10,39 @@ A Nomad Pack that runs OpenBao, a community fork of Vault, as a Nomad job.
 - `count`: number of OpenBao servers; must be 1, 3 or 5. Default 1.
 - `image`: container image repository.
 - `openbao_version`: pinned image tag.
-- `nomad_var_path`: path of the Nomad Variable holding `tls_cert`, `tls_key` and `tls_ca` (PEM); defaults to `nomad/jobs/<job name>`. Not needed when `tls_disable` is true.
+- `nomad_var_path`: path of the Nomad Variable holding `tls_cert`, `tls_key` and `tls_ca` (PEM), plus `static_seal_key` (and `static_seal_previous_key` while rotating) with a static seal; defaults to `nomad/jobs/<job name>`. Not needed when `tls_disable` is true.
 - `tls_disable`: disable TLS on the API listener. For testing only; allowed only with `count` = 1. Default false.
 - `volume_source`: volume name for raft data. For `host`, the host volume name, which must exist on every eligible node. For `csi`, the base name; `per_alloc` appends the index. Default `openbao-data`.
 - `volume_type`: `host` (default) or `csi`. See Storage.
 - `tls_servername`: server name nodes check on each other's certificate when joining over the API. Empty (default) verifies by IP, so the certificate needs IP SANs.
+- `seal_type`: `shamir` (default, no seal block, manual unseal), `static` (auto-unseal from a key in the Nomad Variable) or `transit` (rejected at render time: not yet supported).
+- `static_seal_key_id`: id of the current static seal key. Required and non-empty with `seal_type = static`; letters, digits, `.`, `_` and `-` only. Setting it with another seal type fails.
+- `static_seal_previous_key_id`: id of the previous key, set only during rotation. Must differ from `static_seal_key_id`.
+
+## Static seal
+
+With `seal_type = static` each node renders `seal "static"` with `current_key = "file:///secrets/static-seal-current.key"`. The key comes from the item `static_seal_key` of the Nomad Variable at `nomad_var_path`, written by a template with `error_on_missing_key = true` into `secrets/` (never an environment variable, never `local/`). The seal key templates use `change_mode = "noop"`: the seal config is read only at startup, and a restart on a Variable write would restart every node at once with the old key id and the new key, leaving the cluster sealed.
+
+Trust chains to Nomad's Variable encryption (its keyring). Anyone who can read the Variable can unseal OpenBao, so restrict ACLs on that path. Keep a copy of the key outside the cluster: without it the data cannot be unsealed.
+
+Key format: OpenBao reads the file byte for byte, without trimming, and picks the format by length: 64 characters hex, 44 characters base64, 43 characters unpadded URL-safe base64, or 32 raw bytes. Any other length, including a trailing newline, stops the node starting. The template trims whitespace, so store a text key:
+
+```
+openssl rand -base64 32     # or: openssl rand -hex 32
+```
+
+`nomad var put` replaces every item at the path, so include `tls_cert`, `tls_key` and `tls_ca` when writing the key (or edit with `nomad var get -out json`). With an auto seal `bao operator init` returns recovery keys, not unseal keys.
+
+Rotation:
+
+1. Write the new key to `static_seal_key` and the old key to `static_seal_previous_key`.
+2. Straight away, deploy with `static_seal_key_id` set to the new id and `static_seal_previous_key_id` set to the old id. A node that restarts between steps 1 and 2 stays sealed until the deploy lands, so do them back to back.
+3. After the rollout, make sure a node with the new config has been active (`bao operator step-down` if needed): the active node re-encrypts the stored keys with the current key.
+4. In a later deploy, remove `static_seal_previous_key_id` and then the `static_seal_previous_key` item.
+
+Shamir to static migration is manual; the pack does not automate it. Deploy with `seal_type = static`; each replaced node comes up sealed. Run `bao operator unseal -migrate` with the Shamir keys on each node, standbys first, then step down the active node. See seal migration in the OpenBao documentation: <https://openbao.org/docs/concepts/seal/>.
+
+With `count` > 1 the update gate stays manual with a static seal: nodes unseal themselves, but the TCP check cannot see a node left sealed by a wrong key, key id or key file, and a timer gate would roll that fault onto the next node. Check `bao status` and `bao operator raft list-peers`, then mark the node healthy.
 
 ## Storage
 

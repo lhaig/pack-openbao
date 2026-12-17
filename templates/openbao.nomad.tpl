@@ -24,7 +24,11 @@ job [[ template "job_name" . ]] {
     # {"HealthyAllocationIDs":["<alloc id>"]}. This applies to the first deploy
     # too. Past progress_deadline the deployment fails; with auto_revert false
     # the remaining old nodes keep running. count 1 has no quorum to protect
-    # and keeps the check gate.
+    # and keeps the check gate. This holds with a static seal too: nodes
+    # unseal themselves, so no unseal step remains, but a wrong key, key id or
+    # key file leaves a node sealed while the TCP check still passes, and a
+    # timer gate would roll the same fault onto the next node. Check
+    # `bao status` and `raft list-peers`, then mark the node healthy.
     update {
       max_parallel = 1
 [[- if gt (int (var "count" .)) 1 ]]
@@ -146,7 +150,7 @@ job [[ template "job_name" . ]] {
         destination = "/openbao/file"
       }
 
-      # Shamir seal: no seal block is rendered.
+      # seal_type selects the seal block: shamir renders none.
       # change_mode is noop: with count > 1 this template reads nomadService,
       # and "restart" would restart and reseal every node whenever a peer
       # appears or goes. OpenBao reads retry_join only at startup with an empty
@@ -196,10 +200,25 @@ job [[ template "job_name" . ]] {
 {{- end }}{{- end }}
 [[- end ]]
           }
+[[- template "seal_stanza" . ]]
         EOT
         destination = "local/config.hcl"
         change_mode = "noop"
       }
+[[- if eq (var "seal_type" .) "static" ]]
+
+      # Seal key files, outside the TLS conditional so static works with
+      # tls_disable. change_mode is noop: the seal config is read only at
+      # startup, and a restart on a Variable write would restart every node
+      # at once with the old key id and the new key, leaving the cluster
+      # sealed. The key id (job spec) and key (Variable) take effect together
+      # through the job update's rolling deployment.
+[[ template "seal_key_template" (dict "ctx" . "item" "static_seal_key" "dest" "secrets/static-seal-current.key") ]]
+[[- if var "static_seal_previous_key_id" . ]]
+
+[[ template "seal_key_template" (dict "ctx" . "item" "static_seal_previous_key" "dest" "secrets/static-seal-previous.key") ]]
+[[- end ]]
+[[- end ]]
 [[ if not (var "tls_disable" .) ]]
       # TLS material comes from the Nomad Variable, one file per key. SIGHUP
       # reloads listener certificates; a restart would reseal a Shamir node.

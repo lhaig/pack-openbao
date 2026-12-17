@@ -160,6 +160,8 @@ has defaults 'change_signal += "SIGHUP"'
 has defaults 'count += 1$'
 has defaults 'BAO_CACERT += "/secrets/ca\.crt"'
 lacks defaults 'seal "'
+lacks defaults 'static_seal'
+lacks defaults 'secrets/static-seal'
 lacks defaults 'disable_mlock'
 lacks defaults 'tls_disable'
 lacks defaults 'tls_client_ca_file'
@@ -272,6 +274,7 @@ for n in 3 5; do
   count_is count$n 'change_signal += "SIGHUP"' 3
   # retry_join must sit inside storage "raft", before the end of the template
   join_in_raft count$n
+  lacks count$n 'static_seal'
   no_secret_in_env count$n
 done
 
@@ -281,6 +284,81 @@ lacks job_renamed3 'nomadService "openbao'
 
 variant servername --var count=3 --var tls_servername=bao.example.internal
 has servername 'leader_tls_servername += "bao\.example\.internal"'
+
+# seal_type: shamir renders no seal block; static reads the key from the Nomad Variable
+variant shamir_explicit --var seal_type=shamir
+lacks shamir_explicit 'seal "'
+lacks shamir_explicit 'static_seal'
+lacks shamir_explicit 'secrets/static-seal'
+count_is shamir_explicit 'error_on_missing_key = true' 3
+
+# seal_top_level <name>: the seal block is top level, not inside storage "raft".
+seal_top_level() {
+  if awk '
+    /^ *storage "raft" \{/ { depth = 0; inraft = 1 }
+    /^ *seal "/ { if (inraft) inside++; else outside++ }
+    inraft { line = $0; gsub(/\{\{[^}]*\}\}/, "", line); depth += gsub(/\{/, "{", line) - gsub(/\}/, "}", line); if (depth <= 0) inraft = 0 }
+    END { exit !(outside == 1 && inside == 0) }
+  ' "$(file_of "$1")"; then pass "$1: seal block outside storage raft"; else fail "$1: seal block inside storage raft"; fi
+}
+
+variant static --var seal_type=static --var static_seal_key_id=k1
+has static '^ *seal "static" \{'
+count_is static '^ *seal "' 1
+has static 'current_key_id += "k1"'
+has static 'current_key += "file:///secrets/static-seal-current\.key"'
+has static 'nomadVar "nomad/jobs/openbao"'
+has static '\.static_seal_key\.Value'
+has static 'destination += "secrets/static-seal-current\.key"'
+has static 'trimSpace'
+has static 'end -\}\}$'
+count_is static 'error_on_missing_key = true' 4
+count_is static 'change_mode += "noop"' 2
+count_is static 'change_signal += "SIGHUP"' 3
+lacks static 'previous_key'
+lacks static 'static_seal_previous_key'
+lacks static 'BAO_STATIC_SEAL'
+lacks static 'local/.*seal'
+has static 'health_check += "checks"'
+seal_top_level static
+no_secret_in_env static
+
+variant static_prev --var seal_type=static --var static_seal_key_id=k1 --var static_seal_previous_key_id=k0
+has static_prev 'current_key_id += "k1"'
+has static_prev 'previous_key_id += "k0"'
+has static_prev 'previous_key += "file:///secrets/static-seal-previous\.key"'
+has static_prev '\.static_seal_previous_key\.Value'
+has static_prev 'destination += "secrets/static-seal-previous\.key"'
+count_is static_prev 'error_on_missing_key = true' 5
+count_is static_prev 'change_mode += "noop"' 3
+seal_top_level static_prev
+no_secret_in_env static_prev
+
+variant static_count3 --var seal_type=static --var static_seal_key_id=k1 --var count=3
+has static_count3 '^ *health_check += "manual"'
+has static_count3 '^ *seal "static" \{'
+has static_count3 '^ *retry_join \{'
+join_in_raft static_count3
+seal_top_level static_count3
+no_secret_in_env static_count3
+
+# seal templates must not sit inside the TLS conditional
+variant static_tls_off --var seal_type=static --var static_seal_key_id=k1 --var tls_disable=true
+has static_tls_off '^ *seal "static" \{'
+count_is static_tls_off 'error_on_missing_key = true' 1
+has static_tls_off 'secrets/static-seal-current'
+lacks static_tls_off 'tls_cert_file'
+
+negative seal_type_bad 'seal_type must be shamir, static or transit' --var seal_type=awskms
+negative seal_type_empty 'seal_type must be shamir, static or transit' --var seal_type=
+negative seal_type_transit 'transit.*not yet supported' --var seal_type=transit
+negative static_no_id 'static_seal_key_id' --var seal_type=static
+negative key_id_without_static 'seal_type' --var static_seal_key_id=k1
+negative prev_id_without_static 'seal_type' --var static_seal_previous_key_id=k0
+negative static_prev_no_current 'static_seal_key_id' --var seal_type=static --var static_seal_previous_key_id=k0
+negative static_same_ids 'differ' --var seal_type=static --var static_seal_key_id=k1 --var static_seal_previous_key_id=k1
+negative static_bad_id 'static_seal_key_id.*must match' --var seal_type=static --var 'static_seal_key_id=a"b'
+negative static_bad_prev_id 'static_seal_previous_key_id.*must match' --var seal_type=static --var static_seal_key_id=k1 --var 'static_seal_previous_key_id=a b'
 
 negative count_2 'count must be 1, 3 or 5' --var count=2
 negative count_4 'count must be 1, 3 or 5' --var count=4
@@ -315,6 +393,8 @@ if nomad-pack render "$PACK_DIR" --render-output-template >"$OUT/outputs.log" 2>
 # outputs.tpl: warning only when TLS is disabled
 if nomad-pack render "$PACK_DIR" --render-output-template >"$OUT/o1.log" 2>&1 && ! grep -q 'WARNING' "$OUT/o1.log" && grep -q 'tls_cert' "$OUT/o1.log"; then pass "outputs: default names tls_cert, no warning"; else fail "outputs: default"; fi
 if nomad-pack render "$PACK_DIR" --render-output-template --var tls_disable=true >"$OUT/o2.log" 2>&1 && grep -q 'WARNING: TLS is disabled' "$OUT/o2.log"; then pass "outputs: tls_disable warns"; else fail "outputs: tls_disable warning"; fi
+if nomad-pack render "$PACK_DIR" --render-output-template --var seal_type=static --var static_seal_key_id=k1 >"$OUT/o3.log" 2>&1 && grep -q 'static_seal_key' "$OUT/o3.log" && ! grep -q '<no value>' "$OUT/o3.log"; then pass "outputs: static names static_seal_key"; else fail "outputs: static seal note"; fi
+if grep -q 'static_seal_key' "$OUT/o1.log"; then fail "outputs: default mentions static seal"; else pass "outputs: default has no static seal note"; fi
 
 echo
 echo "passed: $PASSES  failed: $FAILS"
