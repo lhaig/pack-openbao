@@ -21,7 +21,7 @@ variable "datacenters" {
 }
 
 variable "count" {
-  description = "The number of OpenBao servers to run."
+  description = "The number of OpenBao servers to run. Must be 1, 3 or 5 (raft needs an odd number of voters)."
   type        = number
   default     = 1
 }
@@ -40,4 +40,22 @@ variable "openbao_version" {
   description = "The OpenBao image tag. Pinned; never use latest."
   type        = string
   default     = "2.7.3"
+}
+
+variable "nomad_var_path" {
+  description = "Path of the Nomad Variable that holds the secrets. Defaults to nomad/jobs/<job name>. Required keys: tls_cert, tls_key and tls_ca (PEM), unless tls_disable is true."
+  type        = string
+  default     = ""
+}
+
+variable "tls_disable" {
+  description = "Disable TLS on the API listener. For testing only; allowed only with count = 1."
+  type        = bool
+  default     = false
+}
+
+variable "volume_source" {
+  description = "Name of the Nomad host volume for raft data. It must exist with the same name on every node that can run the job."
+  type        = string
+  default     = "openbao-data"
 }

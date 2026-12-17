@@ -45,3 +45,34 @@ Conditionally renders the region if set.
   region = "[[ var "region" . ]]"
 [[- end -]]
 [[- end -]]
+
+[[- /*
+
+## `nomad_var_path` helper
+
+Path of the Nomad Variable that holds the secrets: nomad_var_path if set,
+otherwise nomad/jobs/<job name>.
+
+*/ -]]
+
+[[- define "nomad_var_path" -]]
+[[ coalesce ( var "nomad_var_path" .) (printf "nomad/jobs/%s" (coalesce ( var "job_name" .) (meta "pack.name" .))) ]]
+[[- end -]]
+
+[[- /*
+
+## `validate` helper
+
+Fails rendering on unsupported input: count must be 1, 3 or 5, and
+tls_disable is only allowed with a single node.
+
+*/ -]]
+
+[[- define "validate" -]]
+[[- if not (has (int (var "count" .)) (list 1 3 5)) -]]
+[[- fail (printf "count must be 1, 3 or 5 (raft needs an odd number of voters); got %v" (var "count" .)) -]]
+[[- end -]]
+[[- if and (var "tls_disable" .) (ne (int (var "count" .)) 1) -]]
+[[- fail "tls_disable = true is only allowed with count = 1; a multi-node cluster must use TLS (store tls_cert, tls_key and tls_ca in the Nomad Variable)" -]]
+[[- end -]]
+[[- end -]]

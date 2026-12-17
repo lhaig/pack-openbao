@@ -76,6 +76,13 @@ negative() {
 has()   { if grep -Eq -- "$2" "$(file_of "$1")" 2>/dev/null; then pass "$1: has /$2/"; else fail "$1: expected /$2/"; fi; }
 lacks() { if grep -Eq -- "$2" "$(file_of "$1")" 2>/dev/null; then fail "$1: unexpected /$2/"; else pass "$1: lacks /$2/"; fi; }
 
+# count_is <name> <regex> <n>: the regex must match exactly n lines.
+count_is() {
+  local c
+  c=$(grep -cE -- "$2" "$(file_of "$1")" 2>/dev/null)
+  if [ "${c:-0}" -eq "$3" ]; then pass "$1: /$2/ x$3"; else fail "$1: expected /$2/ x$3, got ${c:-0}"; fi
+}
+
 # group_body <name> <group>: text of one top-level group block (2-space indented).
 group_body() {
   awk -v g="  group \"$2\" {" '
@@ -96,16 +103,79 @@ has defaults 'group "openbao"'
 has defaults 'task "openbao"'
 has defaults 'driver += "docker"'
 has defaults 'image += "openbao/openbao:2\.7\.3"'
-has defaults 'args += \["server", "-config=/local/config\.hcl"\]'
+has defaults 'args += \["bao", "server", "-config=/local/config\.hcl"\]'
 lacks defaults '-dev'
 lacks defaults 'entrypoint'
 has defaults 'datacenters += \["\*"\]'
+has defaults 'user += "root"'
+has defaults 'volume "openbao-data"'
+has defaults 'type += "host"'
+has defaults 'source += "openbao-data"'
+has defaults 'read_only += false'
+has defaults 'destination += "/openbao/file"'
+has defaults 'storage "raft"'
+has defaults 'path += "/openbao/file/raft"'
+has defaults 'node_id += "openbao-\{\{ env "NOMAD_ALLOC_INDEX" \}\}"'
+lacks defaults 'NOMAD_ALLOC_ID'
+has defaults 'api_addr += "https://\{\{ env "NOMAD_ADDR_api" \}\}"'
+has defaults 'cluster_addr += "https://\{\{ env "NOMAD_ADDR_cluster" \}\}"'
+has defaults 'port "cluster"'
+has defaults 'to += 8201'
+has defaults 'cluster_address += "0\.0\.0\.0:8201"'
+has defaults 'tls_cert_file += "/secrets/tls\.crt"'
+has defaults 'tls_key_file += "/secrets/tls\.key"'
+has defaults 'nomadVar "nomad/jobs/openbao"'
+has defaults '\.tls_cert'
+has defaults '\.tls_key'
+has defaults '\.tls_ca'
+has defaults 'destination += "secrets/tls\.crt"'
+has defaults 'destination += "secrets/tls\.key"'
+has defaults 'destination += "secrets/ca\.crt"'
+count_is defaults 'error_on_missing_key = true' 3
+has defaults 'change_signal += "SIGHUP"'
+has defaults 'count += 1$'
+has defaults 'BAO_CACERT += "/secrets/ca\.crt"'
+lacks defaults 'seal "'
+lacks defaults 'disable_mlock'
+lacks defaults 'tls_disable'
+lacks defaults 'tls_client_ca_file'
+lacks defaults 'env += true'
 
 # ---------------------------------------------------------------------------
-# job_renamed: the job_name helper
+# variants: job name, Variable path, volume, TLS off, cluster sizes
 # ---------------------------------------------------------------------------
 variant job_renamed --var job_name=vault-prod
 has job_renamed 'job "vault-prod"'
+has job_renamed 'nomadVar "nomad/jobs/vault-prod"'
+
+variant var_path --var nomad_var_path=secret/openbao
+has var_path 'nomadVar "secret/openbao"'
+
+variant volume_custom --var volume_source=bao-raft
+has volume_custom 'source += "bao-raft"'
+
+# tls_disable is a test-only mode, allowed with count = 1
+variant tls_off --var tls_disable=true
+has tls_off 'tls_disable += true'
+has tls_off 'api_addr += "http://'
+has tls_off 'cluster_addr += "https://'
+lacks tls_off 'nomadVar'
+lacks tls_off 'tls_cert_file'
+lacks tls_off 'error_on_missing_key'
+lacks tls_off 'BAO_CACERT'
+lacks tls_off 'secrets/'
+
+# count 3 and 5 render independent nodes until retry_join arrives
+variant count3 --var count=3
+has count3 'count += 3$'
+variant count5 --var count=5
+has count5 'count += 5$'
+
+negative count_2 'count must be 1, 3 or 5' --var count=2
+negative count_4 'count must be 1, 3 or 5' --var count=4
+negative count_0 'count must be 1, 3 or 5' --var count=0
+negative tls_off_count3 'tls_disable.*count = 1' --var tls_disable=true --var count=3
+negative tls_off_count5 'tls_disable.*count = 1' --var tls_disable=true --var count=5
 
 # ---------------------------------------------------------------------------
 # docs: README lists every variable, supporting files exist, ASCII only
@@ -128,6 +198,10 @@ for w in robust seamless leverage powerful 'open source'; do
 done
 # outputs.tpl renders
 if nomad-pack render "$PACK_DIR" --render-output-template >"$OUT/outputs.log" 2>&1 && ! grep -q '<no value>' "$OUT/outputs.log" && grep -q 'ramble' "$OUT/outputs.log"; then pass "docs: outputs.tpl renders"; else fail "docs: outputs.tpl render"; fi
+
+# outputs.tpl: warning only when TLS is disabled
+if nomad-pack render "$PACK_DIR" --render-output-template >"$OUT/o1.log" 2>&1 && ! grep -q 'WARNING' "$OUT/o1.log" && grep -q 'tls_cert' "$OUT/o1.log"; then pass "outputs: default names tls_cert, no warning"; else fail "outputs: default"; fi
+if nomad-pack render "$PACK_DIR" --render-output-template --var tls_disable=true >"$OUT/o2.log" 2>&1 && grep -q 'WARNING: TLS is disabled' "$OUT/o2.log"; then pass "outputs: tls_disable warns"; else fail "outputs: tls_disable warning"; fi
 
 echo
 echo "passed: $PASSES  failed: $FAILS"
