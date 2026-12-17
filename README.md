@@ -136,3 +136,16 @@ curl -X PUT -H "X-Nomad-Token: $NOMAD_TOKEN" \
 ```
 
 The first deployment needs the same step per node. If nothing is marked within one hour the deployment fails and the remaining nodes keep running.
+
+## Testing
+
+`tests/validate.sh` renders the pack and checks the output; it does not start Docker.
+
+`tests/smoke.sh` runs a three-node cluster in Docker from the pack's rendered `config.hcl` template: init, unseal, `raft join`, failover and rejoin with the Shamir seal, then auto-unseal after restart with a static seal. It also shows the first-deploy race described under Clusters and updates. It needs `docker`, `nomad-pack`, `openssl` and `jq`, takes a few minutes, and is not part of `validate.sh`.
+
+```
+tests/smoke.sh
+SMOKE_SUBNET=10.99.5.0/24 tests/smoke.sh   # if the default 172.29.83.0/24 is in use
+```
+
+It creates a throwaway CA, certificates and keys in a temporary directory and removes its containers, volumes, network and files on exit.

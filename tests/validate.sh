@@ -264,7 +264,9 @@ for n in 3 5; do
   lacks count$n 'nomadService "openbao-active"'
   has count$n 'leader_api_addr += "https://\{\{ \.Address \}\}:\{\{ \.Port \}\}"'
   has count$n 'leader_ca_cert_file += "/secrets/ca\.crt"'
-  has count$n 'ne \.AllocID'
+  has count$n 'if ne \.AllocID \(env "NOMAD_ALLOC_ID"\)'
+  # tests/smoke.sh copies this self-skip when it derives node configs
+  has count$n 'range nomadService "openbao" \}\}\{\{- if ne'
   lacks count$n '^ *leader_tls_servername +='
   has count$n 'operator += "distinct_hosts"'
   has count$n '^ *health_check += "manual"'
